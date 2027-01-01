@@ -36,10 +36,10 @@ jobs:
 
       - name: Build Release App (Unsigned)
         run: |
-          EXTRA_FLAGS=""
+          EXTRA_ARGS=()
           if [ -f "Vendor/TinyASR/lib/libtinyasr.a" ]; then
             echo "Linking libtinyasr.a (real TinyASR C API)"
-            EXTRA_FLAGS="OTHER_LDFLAGS=-ltinyasr OTHER_SWIFT_FLAGS=-DTINYASR_LINKED"
+            EXTRA_ARGS=("OTHER_LDFLAGS=-ltinyasr -lc++" "OTHER_SWIFT_FLAGS=-DTINYASR_LINKED")
           else
             echo "libtinyasr.a not found, building with Swift fallback engine"
           fi
@@ -52,7 +52,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            $EXTRA_FLAGS \
+            "${EXTRA_ARGS[@]}" \
             clean build
 
       - name: Package Unsigned IPA
