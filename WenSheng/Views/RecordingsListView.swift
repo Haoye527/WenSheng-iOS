@@ -83,7 +83,7 @@ struct RecordingsListView: View {
             }
             .tint(.yellow)
         }
-        .swipeActions(edge: .trailing, role: .destructive) {
+        .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
                 modelContext.delete(item)
             } label: {
