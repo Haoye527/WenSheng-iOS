@@ -1,0 +1,29 @@
+name: unpack-source
+on: push
+permissions:
+  contents: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync v2 source package
+        run: |
+          set -eux
+          mkdir -p /tmp/unpack
+          unzip -q WenSheng-v2.zip -d /tmp/unpack
+          build=$(find /tmp/unpack -path '*/.github/workflows/build-ipa.yml' | head -n 1)
+          src=$(dirname "$(dirname "$(dirname "$build")")")
+          echo "Source root: $src"
+          find "$src" -type f | sort
+          echo "File count: $(find "$src" -type f | wc -l)"
+          echo "===== BEGIN build-ipa.yml ====="
+          cat "$build"
+          echo "===== END build-ipa.yml ====="
+          rsync -a --delete --exclude '.git' --exclude '.github/workflows/build-ipa.yml' --exclude '.github/workflows/unpack.yml' "$src"/ ./
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "Update to WenSheng v2 source"
+          git push
