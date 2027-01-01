@@ -230,7 +230,7 @@ struct RecordingSessionView: View {
         HStack(alignment: .top, spacing: 8) {
             Text(formatTime(time))
                 .font(.caption.monospacedDigit().weight(.medium))
-                .foregroundStyle(isPartial ? .secondary : .blue)
+                .foregroundStyle(isPartial ? Color.secondary : Color.blue)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background((isPartial ? Color.secondary : Color.blue).opacity(0.12), in: Capsule())
@@ -238,7 +238,7 @@ struct RecordingSessionView: View {
 
             Text(text)
                 .font(.body)
-                .foregroundStyle(isPartial ? .secondary : .primary)
+                .foregroundStyle(isPartial ? Color.secondary : Color.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
