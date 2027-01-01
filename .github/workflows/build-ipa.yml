@@ -28,8 +28,7 @@ jobs:
           cd /tmp/tinyasr
           cargo build --release --features c-api --target aarch64-apple-ios
           cp target/aarch64-apple-ios/release/libtinyasr.a "$GITHUB_WORKSPACE/Vendor/TinyASR/lib/"
-          cp include/tinyasr.h "$GITHUB_WORKSPACE/Vendor/TinyASR/include/"
-          cp include/tinylid.h "$GITHUB_WORKSPACE/Vendor/TinyASR/include/"
+          cp include/tinyasr.h include/tinylid.h "$GITHUB_WORKSPACE/Vendor/TinyASR/include/"
           ls -lh "$GITHUB_WORKSPACE/Vendor/TinyASR/lib/" "$GITHUB_WORKSPACE/Vendor/TinyASR/include/"
 
       - name: Generate Xcode Project
