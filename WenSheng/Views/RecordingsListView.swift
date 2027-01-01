@@ -25,73 +25,8 @@ struct RecordingsListView: View {
     var body: some View {
         NavigationStack {
             ZStack(alignment: .bottomTrailing) {
-                List {
-                    if filteredRecordings.isEmpty {
-                        ContentUnavailableView(
-                            "还没有语音记录",
-                            systemImage: "waveform",
-                            description: Text("点击右下角「开始录音」或右上角导入音频文件")
-                        )
-                    } else {
-                        ForEach(filteredRecordings) { item in
-                            NavigationLink(destination: RecordingDetailView(recording: item)) {
-                                RecordingRowCard(item: item)
-                            }
-                            .swipeActions(edge: .leading) {
-                                Button {
-                                    item.isStarred.toggle()
-                                } label: {
-                                    Label(item.isStarred ? "取消标星" : "标星", systemImage: item.isStarred ? "star.slash" : "star.fill")
-                                }
-                                .tint(.yellow)
-                            }
-                            .swipeActions(edge: .trailing, role: .destructive) {
-                                Button(role: .destructive) {
-                                    modelContext.delete(item)
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                            }
-                            .contextMenu {
-                                Button {
-                                    UIPasteboard.general.string = item.fullTranscript
-                                } label: {
-                                    Label("复制全文", systemImage: "doc.on.doc")
-                                }
-                                Button {
-                                    item.isStarred.toggle()
-                                } label: {
-                                    Label(item.isStarred ? "取消标星" : "标星重点", systemImage: "star")
-                                }
-                                Button(role: .destructive) {
-                                    modelContext.delete(item)
-                                } label: {
-                                    Label("删除记录", systemImage: "trash")
-                                }
-                            }
-                        }
-                    }
-                }
-                .listStyle(.insetGrouped)
-                .searchable(text: $searchText, prompt: "搜索标题或原话...")
-
-                // v2.0 Thumb-zone floating record capsule
-                Button {
-                    showRecorderSheet = true
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "mic.fill")
-                        Text("开始录音")
-                            .fontWeight(.semibold)
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 13)
-                    .background(.red.gradient, in: Capsule())
-                    .foregroundStyle(.white)
-                    .shadow(color: .red.opacity(0.35), radius: 10, y: 5)
-                }
-                .padding(.trailing, 20)
-                .padding(.bottom, queueManager.isBusy ? 82 : 20)
+                recordingList
+                floatingRecordButton
             }
             .navigationTitle("闻声")
             .toolbar {
@@ -106,21 +41,105 @@ struct RecordingsListView: View {
             .fileImporter(
                 isPresented: $showImporter,
                 allowedContentTypes: [.audio],
-                allowsMultipleSelection: false
-            ) { result in
-                guard case .success(let urls) = result, let url = urls.first else { return }
-                if let imported = try? recorder.importAudio(from: url) {
-                    let title = url.deletingPathExtension().lastPathComponent
-                    let item = RecordingItem(
-                        title: title,
-                        duration: imported.duration,
-                        audioFileName: imported.fileName,
-                        languageCode: "zh"
-                    )
-                    modelContext.insert(item)
-                    queueManager.enqueue(item: item, modelManager: modelManager)
+                allowsMultipleSelection: false,
+                onCompletion: handleImportResult
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var recordingList: some View {
+        List {
+            if filteredRecordings.isEmpty {
+                ContentUnavailableView(
+                    "还没有语音记录",
+                    systemImage: "waveform",
+                    description: Text("点击右下角「开始录音」或右上角导入音频文件")
+                )
+            } else {
+                ForEach(filteredRecordings) { item in
+                    recordingRow(for: item)
                 }
             }
+        }
+        .listStyle(.insetGrouped)
+        .searchable(text: $searchText, prompt: "搜索标题或原话...")
+    }
+
+    @ViewBuilder
+    private func recordingRow(for item: RecordingItem) -> some View {
+        let starTitle = item.isStarred ? "取消标星" : "标星"
+        let starIcon = item.isStarred ? "star.slash" : "star.fill"
+        let contextStarTitle = item.isStarred ? "取消标星" : "标星重点"
+
+        NavigationLink(destination: RecordingDetailView(recording: item)) {
+            RecordingRowCard(item: item)
+        }
+        .swipeActions(edge: .leading) {
+            Button {
+                item.isStarred.toggle()
+            } label: {
+                Label(starTitle, systemImage: starIcon)
+            }
+            .tint(.yellow)
+        }
+        .swipeActions(edge: .trailing, role: .destructive) {
+            Button(role: .destructive) {
+                modelContext.delete(item)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = item.fullTranscript
+            } label: {
+                Label("复制全文", systemImage: "doc.on.doc")
+            }
+            Button {
+                item.isStarred.toggle()
+            } label: {
+                Label(contextStarTitle, systemImage: "star")
+            }
+            Button(role: .destructive) {
+                modelContext.delete(item)
+            } label: {
+                Label("删除记录", systemImage: "trash")
+            }
+        }
+    }
+
+    private var floatingRecordButton: some View {
+        Button {
+            showRecorderSheet = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "mic.fill")
+                Text("开始录音")
+                    .fontWeight(.semibold)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 13)
+            .background(.red.gradient, in: Capsule())
+            .foregroundStyle(.white)
+            .shadow(color: .red.opacity(0.35), radius: 10, y: 5)
+        }
+        .padding(.trailing, 20)
+        .padding(.bottom, queueManager.isBusy ? 82 : 20)
+    }
+
+    private func handleImportResult(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result, let url = urls.first else { return }
+        if let imported = try? recorder.importAudio(from: url) {
+            let title = url.deletingPathExtension().lastPathComponent
+            let item = RecordingItem(
+                title: title,
+                duration: imported.duration,
+                audioFileName: imported.fileName,
+                languageCode: "zh"
+            )
+            modelContext.insert(item)
+            queueManager.enqueue(item: item, modelManager: modelManager)
         }
     }
 }
