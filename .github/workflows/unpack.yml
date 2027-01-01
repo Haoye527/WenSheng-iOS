@@ -1,0 +1,27 @@
+name: unpack-source
+on: push
+permissions:
+  contents: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack source archive
+        run: |
+          set -eux
+          mkdir -p /tmp/unpack
+          unzip -q WenSheng-iOS-v1.0.zip -d /tmp/unpack
+          src=/tmp/unpack
+          if [ -d "$src/WenSheng-iOS" ]; then src="$src/WenSheng-iOS"; fi
+          echo "Files in archive:"
+          find "$src" -type f | sort
+          echo "File count: $(find "$src" -type f | wc -l)"
+          cp -a "$src"/. .
+          rm -f WenSheng-iOS-v1.0.zip .github/workflows/unpack.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "Add WenSheng-iOS source files"
+          git push
