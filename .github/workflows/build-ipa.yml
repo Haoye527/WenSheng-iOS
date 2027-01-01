@@ -39,10 +39,11 @@ jobs:
           EXTRA_FLAGS=""
           if [ -f "Vendor/TinyASR/lib/libtinyasr.a" ]; then
             echo "Linking libtinyasr.a"
-            EXTRA_FLAGS="OTHER_LDFLAGS=-ltinyasr OTHER_SWIFT_FLAGS=-DTINYASR_LINKED"
+            EXTRA_FLAGS="" # TinyASRBridge 尚未按上游真实 C API 改写，先用 Swift fallback，避免链接不存在的符号
           else
             echo "libtinyasr.a not found, building with Swift fallback engine"
           fi
+
           xcodebuild \
             -project WenSheng.xcodeproj \
             -scheme WenSheng \
@@ -62,7 +63,7 @@ jobs:
           zip -r WenSheng-unsigned.ipa Payload
           ls -lh WenSheng-unsigned.ipa
 
-      - name: Upload IPA Artifact
+      - name: Upload Unsigned IPA Artifact
         uses: actions/upload-artifact@v4
         with:
           name: WenSheng-unsigned-ipa
