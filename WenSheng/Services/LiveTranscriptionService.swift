@@ -1,27 +1,43 @@
 import Foundation
 import Combine
 
-/// 录音实时转写预览：tinyasr_session_* 流式识别，边录边出字。
-/// 选「自动识别」时先攒约 3 秒音频用 TinyLID 定语种，再把攒的音频回放进会话。
+/// 录音实时转写预览：tinyasr_session_* 流式识别，边录边按时间分段出字。
+/// 选「自动识别」时等攒够有效人声或达上限后再用 TinyLID 定语种，再把攒的音频回放进会话。
 /// 原生调用全部走一条串行队列，不阻塞录音 tap 和界面。
 @MainActor
 final class LiveTranscriptionService: ObservableObject {
-    @Published var committedText = ""
-    @Published var partialText = ""
+    struct LiveSegment: Identifiable, Equatable, Sendable {
+        let id: UUID
+        var startTime: TimeInterval
+        var endTime: TimeInterval
+        var text: String
+
+        init(id: UUID = UUID(), startTime: TimeInterval, endTime: TimeInterval, text: String) {
+            self.id = id
+            self.startTime = startTime
+            self.endTime = endTime
+            self.text = text
+        }
+    }
+
+    @Published var segments: [LiveSegment] = []
+    @Published var partialSegment: LiveSegment?
     @Published var statusText = ""
     @Published var detectedLanguage: String?
 
     var displayText: String {
-        let text = committedText + partialText
-        return text.isEmpty ? statusText : text
+        let committed = segments.map { "[\(formatTime($0.startTime))] \($0.text)" }.joined(separator: "\n")
+        let partial = partialSegment.map { "[\(formatTime($0.startTime))] \($0.text)" } ?? ""
+        let joined = [committed, partial].filter { !$0.isEmpty }.joined(separator: "\n")
+        return joined.isEmpty ? statusText : joined
     }
 
     private let core = LiveCore()
 
     /// languageCode 为具体代码（如 zh-Hans / en）或 "auto"。
     func start(languageCode: String, modelManager: ModelDownloadManager) {
-        committedText = ""
-        partialText = ""
+        segments = []
+        partialSegment = nil
         detectedLanguage = nil
         let downloaded = OfflineModelID.languagePacks.filter { modelManager.isDownloaded($0) }
         let vadReady = modelManager.isDownloaded(.vad)
@@ -62,31 +78,45 @@ final class LiveTranscriptionService: ObservableObject {
         }
     }
 
-    func feed(_ samples: [Float]) {
+    /// 由录音 tap 线程直接调用，内部切串行队列，不阻塞主线程与音频线程。
+    nonisolated func feed(_ samples: [Float]) {
         core.feed(samples)
     }
 
     func finish() {
-        core.finish { [weak self] event in
+        core.finish(onEvent: { [weak self] event in
             Task { @MainActor in self?.apply(event) }
+        }, completion: nil)
+    }
+
+    /// 等待流式会话彻底刷完并释放 C 模型内存后，再返回最终识别语种，避免与离线转写双模型并发占满内存。
+    func finishAndWait() async -> String? {
+        await withCheckedContinuation { continuation in
+            core.finish(onEvent: { [weak self] event in
+                Task { @MainActor in self?.apply(event) }
+            }, completion: { [weak self] detected in
+                Task { @MainActor in
+                    if let detected {
+                        self?.detectedLanguage = detected
+                    }
+                    continuation.resume(returning: self?.detectedLanguage ?? detected)
+                }
+            })
         }
     }
 
     private func apply(_ event: LiveCore.Event) {
         switch event {
-        case .committed(let text):
-            committedText += text
-            partialText = ""
-        case .replaceAll(let text):
-            committedText = text
-            partialText = ""
-        case .partial(let text):
-            partialText = text
+        case .updateCommitted(let newSegments):
+            segments = newSegments
+            partialSegment = nil
+        case .partial(let seg):
+            partialSegment = seg
         case .detected(let code):
             detectedLanguage = code
             statusText = "已识别语种：\(OfflineModelID.languageName(forCode: code))，正在聆听…"
         case .failed(let message):
-            if committedText.isEmpty, partialText.isEmpty {
+            if segments.isEmpty, partialSegment == nil {
                 statusText = message
             }
         }
@@ -95,10 +125,11 @@ final class LiveTranscriptionService: ObservableObject {
 
 /// 原生会话核心（非主线程）。TINYASR_LINKED 时走真 C API，否则只报状态。
 private final class LiveCore: @unchecked Sendable {
+    typealias LiveSegment = LiveTranscriptionService.LiveSegment
+
     enum Event: Sendable {
-        case committed(String)
-        case replaceAll(String)
-        case partial(String)
+        case updateCommitted([LiveSegment])
+        case partial(LiveSegment?)
         case detected(String)
         case failed(String)
     }
@@ -107,12 +138,14 @@ private final class LiveCore: @unchecked Sendable {
     private var pending: [Float] = []
     private var onEvent: ((Event) -> Void)?
     private var finished = false
+    private var committedWords: [TinyASRBridge.ASRWordToken] = []
 
     #if TINYASR_LINKED
     private var models: OpaquePointer?
     private var session: OpaquePointer?
     // 自动识别状态
     private var autoBuffer: [Float] = []
+    private var autoSpeechCount = 0
     private var autoContext: (dir: URL, packs: [OfflineModelID])?
     #endif
 
@@ -136,6 +169,7 @@ private final class LiveCore: @unchecked Sendable {
             self.onEvent = onEvent
             #if TINYASR_LINKED
             self.autoBuffer = []
+            self.autoSpeechCount = 0
             self.autoContext = (modelDirectory, downloadedPacks)
             #else
             onEvent(.failed("真转写引擎未链接，实时预览不可用；录音照常，结束后转写。"))
@@ -149,15 +183,17 @@ private final class LiveCore: @unchecked Sendable {
             #if TINYASR_LINKED
             if self.autoContext != nil {
                 self.autoBuffer.append(contentsOf: samples)
-                // 攒够约 3 秒就定语种；太短 TinyLID 不可靠。
-                if self.autoBuffer.count >= 16000 * 3 {
-                    self.resolveAutoLocked()
+                if Self.hasSpeechEnergy(samples) {
+                    self.autoSpeechCount += samples.count
+                }
+                if (self.autoBuffer.count >= 16000 * 3 && self.autoSpeechCount >= 16000 * 2)
+                    || self.autoBuffer.count >= 16000 * 10 {
+                    _ = self.resolveAutoLocked()
                 }
                 return
             }
             guard self.session != nil else { return }
             self.pending.append(contentsOf: samples)
-            // 约 320ms 一块喂给流式识别。
             while self.pending.count >= 5120 {
                 let chunk = Array(self.pending.prefix(5120))
                 self.pending.removeFirst(5120)
@@ -167,14 +203,14 @@ private final class LiveCore: @unchecked Sendable {
         }
     }
 
-    func finish(onEvent: @escaping (Event) -> Void) {
+    func finish(onEvent: @escaping (Event) -> Void, completion: ((String?) -> Void)?) {
         queue.async {
             self.onEvent = onEvent
             self.finished = true
+            var detected: String?
             #if TINYASR_LINKED
             if self.autoContext != nil {
-                // 录音太短没攒够 3 秒：有多少用多少定语种，再回放。
-                self.resolveAutoLocked()
+                detected = self.resolveAutoLocked()
             }
             if let session = self.session {
                 if !self.pending.isEmpty {
@@ -187,20 +223,30 @@ private final class LiveCore: @unchecked Sendable {
             }
             self.teardownLocked()
             #endif
+            completion?(detected)
         }
     }
 
     private func resetLocked() {
         finished = false
         pending = []
+        committedWords = []
         #if TINYASR_LINKED
         autoBuffer = []
+        autoSpeechCount = 0
         autoContext = nil
         teardownLocked()
         #endif
     }
 
     #if TINYASR_LINKED
+    private static func hasSpeechEnergy(_ samples: [Float]) -> Bool {
+        guard !samples.isEmpty else { return false }
+        var sum: Float = 0
+        for s in samples { sum += s * s }
+        return sqrt(sum / Float(samples.count)) > 0.015
+    }
+
     private func teardownLocked() {
         if let session { tinyasr_session_free(session) }
         session = nil
@@ -228,10 +274,12 @@ private final class LiveCore: @unchecked Sendable {
         session = opened
     }
 
-    private func resolveAutoLocked() {
-        guard let context = autoContext else { return }
+    @discardableResult
+    private func resolveAutoLocked() -> String? {
+        guard let context = autoContext else { return nil }
         let buffer = autoBuffer
         autoBuffer = []
+        autoSpeechCount = 0
         autoContext = nil
 
         let candidates = context.packs.flatMap { $0.languages.map { $0.code } }
@@ -240,22 +288,21 @@ private final class LiveCore: @unchecked Sendable {
             candidates: candidates,
             modelDirectory: context.dir
         )
-        // 识别不到就退回已下载的第一个语言（中文包排在最前）。
         let code = detected ?? context.packs.first?.languages.first?.code ?? "zh-Hans"
         guard let pack = OfflineModelID.pack(forLanguageCode: code),
               context.packs.contains(pack) else {
             onEvent?(.failed("自动识别的语种没有已下载语言包；录音照常，结束后转写。"))
-            return
+            return detected
         }
         onEvent?(.detected(code))
         openSessionLocked(dir: context.dir, pack: pack, languageCode: code)
-        // 把攒下的音频回放进会话，实时文字从头跟上。
         pending.append(contentsOf: buffer)
         while pending.count >= 5120 {
             let chunk = Array(pending.prefix(5120))
             pending.removeFirst(5120)
             pushLocked(chunk)
         }
+        return code
     }
 
     private func pushLocked(_ chunk: [Float]) {
@@ -269,7 +316,6 @@ private final class LiveCore: @unchecked Sendable {
         }
     }
 
-    /// JSON 事件数组：commit 定稿追加，partial（open+tail）替换未定稿，eou 忽略。
     private func emitLocked(_ json: String) {
         guard let data = json.data(using: .utf8),
               let events = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
@@ -278,34 +324,44 @@ private final class LiveCore: @unchecked Sendable {
         for event in events {
             switch event["type"] as? String {
             case "commit":
-                let text = Self.joinWords(event["words"] as? [[String: Any]] ?? [])
-                if !text.isEmpty { onEvent?(.committed(text)) }
+                let words = TinyASRBridge.parseWordTokens(from: event["words"] as? [[String: Any]] ?? [])
+                if !words.isEmpty {
+                    committedWords.append(contentsOf: words)
+                    let segs = TinyASRBridge.groupWords(committedWords).map {
+                        LiveSegment(startTime: $0.start, endTime: $0.end, text: $0.text)
+                    }
+                    onEvent?(.updateCommitted(segs))
+                }
             case "replace":
-                let text = Self.joinWords(event["words"] as? [[String: Any]] ?? [])
-                if !text.isEmpty { onEvent?(.replaceAll(text)) }
+                committedWords = TinyASRBridge.parseWordTokens(from: event["words"] as? [[String: Any]] ?? [])
+                let segs = TinyASRBridge.groupWords(committedWords).map {
+                    LiveSegment(startTime: $0.start, endTime: $0.end, text: $0.text)
+                }
+                onEvent?(.updateCommitted(segs))
             case "partial":
-                let open = Self.joinWords(event["open"] as? [[String: Any]] ?? [])
-                let tail = Self.joinWords(event["tail"] as? [[String: Any]] ?? [])
-                onEvent?(.partial(open + tail))
+                let open = TinyASRBridge.parseWordTokens(from: event["open"] as? [[String: Any]] ?? [])
+                let tail = TinyASRBridge.parseWordTokens(from: event["tail"] as? [[String: Any]] ?? [])
+                let combined = open + tail
+                if combined.isEmpty {
+                    onEvent?(.partial(nil))
+                } else {
+                    var text = ""
+                    for token in combined {
+                        TinyASRBridge.appendWord(token.text, join: token.join, to: &text)
+                    }
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        onEvent?(.partial(nil))
+                    } else {
+                        let start = combined.first?.start ?? committedWords.last?.end ?? 0
+                        let end = combined.last?.end ?? start
+                        onEvent?(.partial(LiveSegment(startTime: start, endTime: end, text: trimmed)))
+                    }
+                }
             default:
                 break
             }
         }
-    }
-
-    private static func joinWords(_ words: [[String: Any]]) -> String {
-        var text = ""
-        for word in words {
-            guard let piece = word["text"] as? String, !piece.isEmpty else { continue }
-            let join = (word["join"] as? NSNumber)?.boolValue ?? false
-            if !text.isEmpty, !join,
-               let last = text.last, last.isASCII, last.isLetter || last.isNumber,
-               let first = piece.first, first.isASCII, first.isLetter || first.isNumber {
-                text += " "
-            }
-            text += piece
-        }
-        return text
     }
     #endif
 }

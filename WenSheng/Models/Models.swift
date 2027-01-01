@@ -7,6 +7,44 @@ enum AIProviderType: String, CaseIterable, Codable, Identifiable {
     case custom = "第三方兼容"
 
     var id: String { rawValue }
+
+    var defaultBaseURL: String {
+        switch self {
+        case .openai: return "https://api.openai.com/v1"
+        case .gemini: return "https://generativelanguage.googleapis.com"
+        case .custom: return "https://api.deepseek.com/v1"
+        }
+    }
+
+    var defaultModel: String {
+        switch self {
+        case .openai: return "gpt-4o-mini"
+        case .gemini: return "gemini-2.5-flash"
+        case .custom: return "deepseek-chat"
+        }
+    }
+}
+
+struct AIProfile: Identifiable, Codable, Hashable {
+    var id: UUID
+    var name: String
+    var provider: AIProviderType
+    var baseURL: String
+    var model: String
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        provider: AIProviderType,
+        baseURL: String? = nil,
+        model: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.provider = provider
+        self.baseURL = baseURL ?? provider.defaultBaseURL
+        self.model = model ?? provider.defaultModel
+    }
 }
 
 enum AnalysisTemplate: String, CaseIterable, Codable, Identifiable {
@@ -25,6 +63,30 @@ enum AnalysisTemplate: String, CaseIterable, Codable, Identifiable {
         case .todo:
             return "请从以下录音文本中提取所有明确的承诺、待办事项和下一步计划，每行以 '- [ ] ' 开头列出。"
         }
+    }
+
+    /// 从 AI 输出的待办 Markdown 中提取干净的待办标题列表。
+    static func extractTodoTitles(from markdown: String) -> [String] {
+        var titles: [String] = []
+        for rawLine in markdown.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            var candidate: String?
+            for prefix in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] ", "- ", "* "] {
+                if trimmed.hasPrefix(prefix) {
+                    candidate = String(trimmed.dropFirst(prefix.count))
+                    break
+                }
+            }
+            if candidate == nil,
+               let dotRange = trimmed.range(of: #"^\d+\.\s+"#, options: .regularExpression) {
+                candidate = String(trimmed[dotRange.upperBound...])
+            }
+            if let clean = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !clean.isEmpty {
+                titles.append(clean)
+            }
+        }
+        return titles
     }
 }
 
@@ -55,17 +117,19 @@ struct OfflineModelID: Hashable, Identifiable {
         }
     }
 
-    /// 官方模型地址（Hugging Face TelegramMessenger/TinyASR models/）。
-    /// 下载的是 .gz，落盘前要解压。
-    var downloadURL: URL? {
+    /// 官方模型地址（Hugging Face TelegramMessenger/TinyASR models/，支持切换国内镜像）。
+    func downloadURL(useMirror: Bool = false) -> URL? {
         let file: String
         switch rawValue {
         case "silero-vad": file = "silero_vad.onnx.gz"
         case "tinylid": file = "tinylid.bin.gz"
         default: file = "\(rawValue).tzf.gz"
         }
-        return URL(string: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/\(file)")
+        let host = useMirror ? "https://hf-mirror.com" : "https://huggingface.co"
+        return URL(string: "\(host)/TelegramMessenger/TinyASR/resolve/main/models/\(file)")
     }
+
+    var downloadURL: URL? { downloadURL(useMirror: false) }
 
     static let vad = OfflineModelID(rawValue: "silero-vad", title: "Silero-VAD 人声检测", sizeMB: 1.9, languages: [])
     static let lid = OfflineModelID(rawValue: "tinylid", title: "TinyLID 自动语种识别", sizeMB: 3.7, languages: [])
@@ -116,11 +180,10 @@ struct OfflineModelID: Hashable, Identifiable {
     static var en: OfflineModelID { pack(forLanguageCode: "en") ?? languagePacks[1] }
     static var allCases: [OfflineModelID] { languagePacks + [vad, lid] }
 
-    /// 语言代码 → 推荐语言包（按官方 models.json 的推荐映射：
-    /// en 用 en-ru-uk，fa 用 fa，bn 用 bn，km 用 en-km）。
+    /// 语言代码 → 推荐语言包（按官方 models.json 的推荐映射）。
     static func pack(forLanguageCode code: String) -> OfflineModelID? {
-        let normalized = code.replacingOccurrences(of: "_", with: "-")
-        switch normalized.lowercased() {
+        let normalized = code.replacingOccurrences(of: "_", with: "-").lowercased()
+        switch normalized {
         case "zh", "zh-hans", "zh-hant", "zh-cn", "zh-tw", "zh-hk", "cmn":
             return zh
         case "en":
@@ -135,17 +198,40 @@ struct OfflineModelID: Hashable, Identifiable {
             return languagePacks.first { $0.rawValue == "uz" }
         case "hi":
             return languagePacks.first { $0.rawValue == "hi-mr-ur" }
+        case "no", "nb", "nn":
+            return languagePacks.first { $0.rawValue == "nl-sv-no-da-is-af" }
         default:
-            return languagePacks.first { pack in
-                pack.languages.contains { $0.code.lowercased() == normalized.lowercased() }
+            if let exact = languagePacks.first(where: { pack in
+                pack.languages.contains { $0.code.lowercased() == normalized }
+            }) {
+                return exact
             }
+            if let base = normalized.split(separator: "-").first.map(String.init), base != normalized {
+                return pack(forLanguageCode: base)
+            }
+            return nil
         }
     }
 
     static func languageName(forCode code: String) -> String {
+        let normalized = code.replacingOccurrences(of: "_", with: "-").lowercased()
+        switch normalized {
+        case "zh", "zh-cn": return "简体中文"
+        case "zh-tw", "zh-hk": return "繁体中文"
+        case "no", "nb": return "挪威语（书面）"
+        case "nn": return "挪威语（新挪威）"
+        default: break
+        }
         for pack in languagePacks {
-            if let lang = pack.languages.first(where: { $0.code.lowercased() == code.lowercased() }) {
+            if let lang = pack.languages.first(where: { $0.code.lowercased() == normalized }) {
                 return lang.name
+            }
+        }
+        if let base = normalized.split(separator: "-").first.map(String.init), base != normalized {
+            for pack in languagePacks {
+                if let lang = pack.languages.first(where: { $0.code.lowercased() == base }) {
+                    return lang.name
+                }
             }
         }
         return code
@@ -188,7 +274,7 @@ final class RecordingItem {
         createdAt: Date = Date(),
         duration: TimeInterval = 0,
         audioFileName: String? = nil,
-        languageCode: String = "zh",
+        languageCode: String = "zh-Hans",
         isStarred: Bool = false
     ) {
         self.id = UUID()
@@ -282,7 +368,8 @@ final class ActionItem {
 }
 
 func formatTime(_ seconds: TimeInterval) -> String {
-    let mins = Int(seconds) / 60
-    let secs = Int(seconds) % 60
+    let total = max(Int(seconds), 0)
+    let mins = total / 60
+    let secs = total % 60
     return String(format: "%02d:%02d", mins, secs)
 }

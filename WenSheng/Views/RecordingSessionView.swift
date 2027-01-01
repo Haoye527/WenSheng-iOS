@@ -10,39 +10,49 @@ struct RecordingSessionView: View {
 
     @State private var selectedLang = "auto"
     @State private var errorMessage: String?
+    @State private var isFinishing = false
     @StateObject private var live = LiveTranscriptionService()
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 24) {
+            VStack(spacing: 14) {
                 // Silero-VAD status pill
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(recorder.isVoiceDetected ? .green : .secondary)
+                        .fill(recorder.isPaused ? .orange : (recorder.isVoiceDetected ? .green : .secondary))
                         .frame(width: 8, height: 8)
-                    Text(recorder.isVoiceDetected ? "Silero-VAD：检测到人声" : "Silero-VAD：静音过滤中")
+                    Text(recorder.isPaused
+                         ? "录音已暂停"
+                         : (recorder.isVoiceDetected ? "Silero-VAD：检测到人声" : "Silero-VAD：静音过滤中"))
                         .font(.caption.weight(.medium))
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .background(.ultraThinMaterial, in: Capsule())
 
+                if let interruption = recorder.interruptionError {
+                    Text(interruption)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal)
+                }
+
                 Text(formatTime(recorder.elapsedTime))
-                    .font(.system(size: 56, weight: .light, design: .rounded).monospacedDigit())
+                    .font(.system(size: 46, weight: .light, design: .rounded).monospacedDigit())
 
                 // Live waveform
                 HStack(alignment: .center, spacing: 3) {
                     ForEach(Array(recorder.waveformHistory.suffix(48).enumerated()), id: \.offset) { _, value in
                         Capsule()
                             .fill(Color.accentColor.gradient)
-                            .frame(width: 4, height: max(6, CGFloat(value) * 72))
+                            .frame(width: 4, height: max(5, CGFloat(value) * 52))
                     }
                 }
-                .frame(height: 80)
+                .frame(height: 56)
                 .padding(.horizontal)
 
-                // 实时转写预览：边录边出字
-                VStack(alignment: .leading, spacing: 8) {
+                // 实时转写预览：自适应占满剩余高度，按时间分段显示并自动滚到底部不截断
+                VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("端侧实时预览")
                             .font(.caption.weight(.semibold))
@@ -72,15 +82,44 @@ struct RecordingSessionView: View {
                             .font(.subheadline)
                         }
                     }
-                    ScrollView {
-                        Text(live.displayText.isEmpty ? "正在聆听…" : live.displayText)
-                            .font(.body)
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 10) {
+                                if live.segments.isEmpty && live.partialSegment == nil {
+                                    Text(live.statusText.isEmpty ? "正在聆听…" : live.statusText)
+                                        .font(.body)
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                } else {
+                                    ForEach(live.segments) { seg in
+                                        liveRow(time: seg.startTime, text: seg.text, isPartial: false)
+                                    }
+                                    if let partial = live.partialSegment {
+                                        liveRow(time: partial.startTime, text: partial.text, isPartial: true)
+                                    }
+                                }
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("live_bottom")
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .onChange(of: live.segments) { _, _ in
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                proxy.scrollTo("live_bottom", anchor: .bottom)
+                            }
+                        }
+                        .onChange(of: live.partialSegment) { _, _ in
+                            withAnimation(.easeOut(duration: 0.15)) {
+                                proxy.scrollTo("live_bottom", anchor: .bottom)
+                            }
+                        }
                     }
-                    .frame(height: 110)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .padding()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal)
                 .onChange(of: selectedLang) { _, newLang in
@@ -95,17 +134,15 @@ struct RecordingSessionView: View {
                         .foregroundStyle(.orange)
                 }
 
-                Spacer()
-
-                // Controls: Bookmark + Stop
-                HStack(spacing: 32) {
+                // Controls: Bookmark + Stop + Pause/Resume
+                HStack(spacing: 28) {
                     Button {
                         recorder.addBookmark()
                     } label: {
                         VStack(spacing: 6) {
                             Image(systemName: "bookmark.fill")
                                 .font(.title2)
-                                .frame(width: 56, height: 56)
+                                .frame(width: 54, height: 54)
                                 .background(Color.orange.opacity(0.15), in: Circle())
                                 .foregroundStyle(.orange)
                             Text("标记重点")
@@ -113,6 +150,7 @@ struct RecordingSessionView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .disabled(isFinishing)
 
                     Button {
                         finishRecording()
@@ -120,27 +158,49 @@ struct RecordingSessionView: View {
                         VStack(spacing: 6) {
                             Image(systemName: "stop.fill")
                                 .font(.title)
-                                .frame(width: 72, height: 72)
+                                .frame(width: 70, height: 70)
                                 .background(.red.gradient, in: Circle())
                                 .foregroundStyle(.white)
-                            Text("结束并转写")
+                            Text(isFinishing ? "收尾中..." : "结束并转写")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .disabled(isFinishing)
+
+                    Button {
+                        if recorder.isPaused {
+                            recorder.resumeRecording()
+                        } else {
+                            recorder.pauseRecording()
+                        }
+                    } label: {
+                        VStack(spacing: 6) {
+                            Image(systemName: recorder.isPaused ? "play.fill" : "pause.fill")
+                                .font(.title2)
+                                .frame(width: 54, height: 54)
+                                .background(Color.blue.opacity(0.15), in: Circle())
+                                .foregroundStyle(.blue)
+                            Text(recorder.isPaused ? "继续" : "暂停")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(isFinishing)
                 }
-                .padding(.bottom, 24)
+                .padding(.bottom, 16)
             }
-            .padding(.top)
+            .padding(.top, 8)
             .navigationTitle("录音中")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") {
-                        _ = recorder.stopRecording()
+                        recorder.cancelRecording()
                         live.finish()
                         dismiss()
                     }
+                    .disabled(isFinishing)
                 }
             }
             .onAppear {
@@ -155,7 +215,10 @@ struct RecordingSessionView: View {
                     errorMessage = error.localizedDescription
                 }
             }
-            .alert("无法启动录音", isPresented: .constant(errorMessage != nil)) {
+            .alert("无法启动录音", isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            )) {
                 Button("确定") { dismiss() }
             } message: {
                 Text(errorMessage ?? "")
@@ -163,25 +226,47 @@ struct RecordingSessionView: View {
         }
     }
 
+    private func liveRow(time: TimeInterval, text: String, isPartial: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(formatTime(time))
+                .font(.caption.monospacedDigit().weight(.medium))
+                .foregroundStyle(isPartial ? .secondary : .blue)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background((isPartial ? Color.secondary : Color.blue).opacity(0.12), in: Capsule())
+                .padding(.top, 2)
+
+            Text(text)
+                .font(.body)
+                .foregroundStyle(isPartial ? .secondary : .primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private func finishRecording() {
+        guard !isFinishing else { return }
+        isFinishing = true
         guard let result = recorder.stopRecording() else {
             live.finish()
             dismiss()
             return
         }
-        live.finish()
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MM月dd日 HH:mm 录音"
-        let item = RecordingItem(
-            title: formatter.string(from: Date()),
-            duration: result.duration,
-            audioFileName: result.fileName,
-            languageCode: selectedLang == "auto" ? (live.detectedLanguage ?? "auto") : selectedLang
-        )
-        item.waveformSamples = result.waveform
-        item.bookmarks = result.bookmarks.map { BookmarkMarker(timestamp: $0) }
-        modelContext.insert(item)
-        queueManager.enqueue(item: item, modelManager: modelManager)
-        dismiss()
+        Task {
+            let detected = await live.finishAndWait()
+            let formatter = DateFormatter()
+            formatter.dateFormat = "MM月dd日 HH:mm 录音"
+            let item = RecordingItem(
+                title: formatter.string(from: Date()),
+                duration: result.duration,
+                audioFileName: result.fileName,
+                languageCode: selectedLang == "auto" ? (detected ?? "auto") : selectedLang
+            )
+            item.waveformSamples = result.waveform
+            item.bookmarks = result.bookmarks.map { BookmarkMarker(timestamp: $0) }
+            modelContext.insert(item)
+            try? modelContext.save()
+            queueManager.enqueue(item: item, modelManager: modelManager)
+            dismiss()
+        }
     }
 }

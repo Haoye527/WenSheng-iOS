@@ -2,77 +2,237 @@ import Foundation
 
 @MainActor
 final class AIService: ObservableObject {
-    @Published var selectedProvider: AIProviderType {
-        didSet { UserDefaults.standard.set(selectedProvider.rawValue, forKey: "ai_provider") }
+    @Published var profiles: [AIProfile] = [] {
+        didSet { persistProfiles() }
     }
-    @Published var openaiModel: String {
-        didSet { UserDefaults.standard.set(openaiModel, forKey: "openai_model") }
+    @Published var selectedProfileID: UUID? {
+        didSet {
+            if let id = selectedProfileID {
+                UserDefaults.standard.set(id.uuidString, forKey: Self.selectedIDKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.selectedIDKey)
+            }
+        }
     }
-    @Published var geminiModel: String {
-        didSet { UserDefaults.standard.set(geminiModel, forKey: "gemini_model") }
+
+    private static let profilesKey = "ai_profiles_v2"
+    private static let selectedIDKey = "ai_selected_profile_id"
+
+    var selectedProfile: AIProfile? {
+        if let id = selectedProfileID, let match = profiles.first(where: { $0.id == id }) {
+            return match
+        }
+        return profiles.first
     }
-    @Published var customBaseURL: String {
-        didSet { UserDefaults.standard.set(customBaseURL, forKey: "custom_base_url") }
-    }
-    @Published var customModel: String {
-        didSet { UserDefaults.standard.set(customModel, forKey: "custom_model") }
+
+    var selectedProvider: AIProviderType {
+        selectedProfile?.provider ?? .openai
     }
 
     init() {
-        let saved = UserDefaults.standard.string(forKey: "ai_provider") ?? AIProviderType.openai.rawValue
-        self.selectedProvider = AIProviderType(rawValue: saved) ?? .openai
-        self.openaiModel = UserDefaults.standard.string(forKey: "openai_model") ?? "gpt-4o-mini"
-        self.geminiModel = UserDefaults.standard.string(forKey: "gemini_model") ?? "gemini-2.5-flash"
-        self.customBaseURL = UserDefaults.standard.string(forKey: "custom_base_url") ?? "https://api.deepseek.com/v1"
-        self.customModel = UserDefaults.standard.string(forKey: "custom_model") ?? "deepseek-chat"
+        if let data = UserDefaults.standard.data(forKey: Self.profilesKey),
+           let decoded = try? JSONDecoder().decode([AIProfile].self, from: data) {
+            self.profiles = decoded
+            if let savedID = UserDefaults.standard.string(forKey: Self.selectedIDKey),
+               let uuid = UUID(uuidString: savedID),
+               decoded.contains(where: { $0.id == uuid }) {
+                self.selectedProfileID = uuid
+            } else {
+                self.selectedProfileID = decoded.first?.id
+            }
+        } else {
+            migrateLegacyProfiles()
+        }
     }
 
-    func apiKey(for provider: AIProviderType) -> String {
-        KeychainHelper.read(for: provider.rawValue)
+    private func migrateLegacyProfiles() {
+        let legacyProviderRaw = UserDefaults.standard.string(forKey: "ai_provider") ?? AIProviderType.openai.rawValue
+        let legacyProvider = AIProviderType(rawValue: legacyProviderRaw) ?? .openai
+        let openaiModel = UserDefaults.standard.string(forKey: "openai_model") ?? AIProviderType.openai.defaultModel
+        let geminiModel = UserDefaults.standard.string(forKey: "gemini_model") ?? AIProviderType.gemini.defaultModel
+        let customBaseURL = UserDefaults.standard.string(forKey: "custom_base_url") ?? AIProviderType.custom.defaultBaseURL
+        let customModel = UserDefaults.standard.string(forKey: "custom_model") ?? AIProviderType.custom.defaultModel
+
+        let openaiProfile = AIProfile(name: "OpenAI", provider: .openai, baseURL: AIProviderType.openai.defaultBaseURL, model: openaiModel)
+        let geminiProfile = AIProfile(name: "Gemini", provider: .gemini, baseURL: AIProviderType.gemini.defaultBaseURL, model: geminiModel)
+        let customProfile = AIProfile(name: "DeepSeek / 兼容接口", provider: .custom, baseURL: customBaseURL, model: customModel)
+
+        self.profiles = [openaiProfile, geminiProfile, customProfile]
+
+        for (legacyKey, profile) in [
+            (AIProviderType.openai.rawValue, openaiProfile),
+            (AIProviderType.gemini.rawValue, geminiProfile),
+            (AIProviderType.custom.rawValue, customProfile)
+        ] {
+            let oldSecret = KeychainHelper.read(for: legacyKey)
+            if !oldSecret.isEmpty {
+                setAPIKey(oldSecret, for: profile.id)
+            }
+        }
+
+        switch legacyProvider {
+        case .openai: self.selectedProfileID = openaiProfile.id
+        case .gemini: self.selectedProfileID = geminiProfile.id
+        case .custom: self.selectedProfileID = customProfile.id
+        }
     }
 
-    func setAPIKey(_ key: String, for provider: AIProviderType) {
-        KeychainHelper.save(key, for: provider.rawValue)
+    private func persistProfiles() {
+        if let encoded = try? JSONEncoder().encode(profiles) {
+            UserDefaults.standard.set(encoded, forKey: Self.profilesKey)
+        }
+    }
+
+    private static func keychainAccount(for profileID: UUID) -> String {
+        "profile_\(profileID.uuidString)"
+    }
+
+    func apiKey(for profileID: UUID) -> String {
+        KeychainHelper.read(for: Self.keychainAccount(for: profileID))
+    }
+
+    func setAPIKey(_ key: String, for profileID: UUID) {
+        KeychainHelper.save(key.trimmingCharacters(in: .whitespacesAndNewlines), for: Self.keychainAccount(for: profileID))
+    }
+
+    func selectProfile(_ profile: AIProfile) {
+        selectedProfileID = profile.id
+    }
+
+    @discardableResult
+    func addProfile(name: String, provider: AIProviderType, baseURL: String, model: String, apiKey: String) -> AIProfile {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let profile = AIProfile(
+            name: trimmedName.isEmpty ? provider.rawValue : trimmedName,
+            provider: provider,
+            baseURL: trimmedURL.isEmpty ? provider.defaultBaseURL : trimmedURL,
+            model: trimmedModel.isEmpty ? provider.defaultModel : trimmedModel
+        )
+        profiles.append(profile)
+        if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            setAPIKey(apiKey, for: profile.id)
+        }
+        selectedProfileID = profile.id
+        return profile
+    }
+
+    func updateProfile(_ updated: AIProfile) {
+        guard let idx = profiles.firstIndex(where: { $0.id == updated.id }) else { return }
+        profiles[idx] = updated
+    }
+
+    func deleteProfile(_ profile: AIProfile) {
+        setAPIKey("", for: profile.id)
+        profiles.removeAll { $0.id == profile.id }
+        if selectedProfileID == profile.id {
+            selectedProfileID = profiles.first?.id
+        }
     }
 
     func analyze(transcript: String, template: AnalysisTemplate) async throws -> String {
         try await sendPrompt(system: template.systemPrompt, user: transcript)
     }
 
-    func askQuestion(_ question: String, context: String) async throws -> String {
-        let system = "你是用户的个人记忆库助手「闻声 AI」。请仅基于提供的历史录音记录回答问题，并在结论后标注引用的录音标题与时间点。"
-        return try await sendPrompt(system: system, user: "【历史记录】\n\(context)\n\n【问题】\n\(question)")
+    func streamAnalyze(
+        transcript: String,
+        template: AnalysisTemplate,
+        onDelta: @MainActor @escaping (String) -> Void
+    ) async throws -> String {
+        try await streamPrompt(system: template.systemPrompt, user: transcript, onDelta: onDelta)
+    }
+
+    func suggestTitle(for transcript: String) async throws -> String {
+        let snippet = String(transcript.prefix(2000))
+        let system = "请根据录音内容起一个简短准确的中文标题（不超过16个字），不要加引号、句号或多余解释，直接输出标题文本。"
+        let raw = try await sendPrompt(system: system, user: snippet)
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "“”\"'。"))
+    }
+
+    func streamAskQuestion(
+        _ question: String,
+        history: [(role: String, content: String)],
+        context: String,
+        onDelta: @MainActor @escaping (String) -> Void
+    ) async throws -> String {
+        let system = "你是用户的个人记忆库助手「闻声 AI」。请基于提供的历史录音记录回答问题，并在结论后标注引用的录音标题与时间点。"
+        var historyText = ""
+        if !history.isEmpty {
+            let recent = history.suffix(6).map { "\($0.role == "user" ? "用户" : "助手")：\($0.content)" }.joined(separator: "\n")
+            historyText = "\n\n【此前对话】\n\(recent)"
+        }
+        let userPrompt = "【历史记录】\n\(context)\(historyText)\n\n【当前问题】\n\(question)"
+        return try await streamPrompt(system: system, user: userPrompt, onDelta: onDelta)
     }
 
     func sendPrompt(system: String, user: String) async throws -> String {
-        let key = apiKey(for: selectedProvider)
-        guard !key.isEmpty else {
-            throw NSError(domain: "AIService", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先在设置中配置 \(selectedProvider.rawValue) API Key"])
-        }
-
-        switch selectedProvider {
+        let (profile, key) = try activeCredentials()
+        switch profile.provider {
         case .openai:
             return try await callOpenAICompatible(
-                baseURL: "https://api.openai.com/v1",
+                baseURL: profile.baseURL.isEmpty ? AIProviderType.openai.defaultBaseURL : profile.baseURL,
                 apiKey: key,
-                model: openaiModel,
+                model: profile.model,
                 system: system,
                 user: user
             )
         case .custom:
             return try await callOpenAICompatible(
-                baseURL: customBaseURL,
+                baseURL: profile.baseURL,
                 apiKey: key,
-                model: customModel,
+                model: profile.model,
                 system: system,
                 user: user
             )
         case .gemini:
-            return try await callGeminiNative(apiKey: key, model: geminiModel, system: system, user: user)
+            return try await callGeminiNative(apiKey: key, model: profile.model, system: system, user: user)
         }
     }
 
-    private func callOpenAICompatible(baseURL: String, apiKey: String, model: String, system: String, user: String) async throws -> String {
+    func streamPrompt(
+        system: String,
+        user: String,
+        onDelta: @MainActor @escaping (String) -> Void
+    ) async throws -> String {
+        let (profile, key) = try activeCredentials()
+        switch profile.provider {
+        case .openai:
+            return try await streamOpenAICompatible(
+                baseURL: profile.baseURL.isEmpty ? AIProviderType.openai.defaultBaseURL : profile.baseURL,
+                apiKey: key,
+                model: profile.model,
+                system: system,
+                user: user,
+                onDelta: onDelta
+            )
+        case .custom:
+            return try await streamOpenAICompatible(
+                baseURL: profile.baseURL,
+                apiKey: key,
+                model: profile.model,
+                system: system,
+                user: user,
+                onDelta: onDelta
+            )
+        case .gemini:
+            return try await streamGeminiNative(apiKey: key, model: profile.model, system: system, user: user, onDelta: onDelta)
+        }
+    }
+
+    private func activeCredentials() throws -> (AIProfile, String) {
+        guard let profile = selectedProfile else {
+            throw NSError(domain: "AIService", code: 400, userInfo: [NSLocalizedDescriptionKey: "请先在设置中添加并选择一个 AI 接口"])
+        }
+        let key = apiKey(for: profile.id).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else {
+            throw NSError(domain: "AIService", code: 401, userInfo: [NSLocalizedDescriptionKey: "请先为「\(profile.name)」配置 API Key"])
+        }
+        return (profile, key)
+    }
+
+    private func buildOpenAIRequest(baseURL: String, apiKey: String, model: String, system: String, user: String, stream: Bool) throws -> URLRequest {
         let url = try Self.chatCompletionsURL(from: baseURL)
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -82,11 +242,11 @@ final class AIService: ObservableObject {
         guard !trimmedModel.isEmpty else {
             throw NSError(domain: "AIService", code: 400, userInfo: [NSLocalizedDescriptionKey: "模型名称为空，请填模型名（如 deepseek-chat）"])
         }
-        var req = URLRequest(url: url, timeoutInterval: 60)
+        var req = URLRequest(url: url, timeoutInterval: 90)
         req.httpMethod = "POST"
         req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue(stream ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
 
         let payload: [String: Any] = [
             "model": trimmedModel,
@@ -94,10 +254,14 @@ final class AIService: ObservableObject {
                 ["role": "system", "content": system],
                 ["role": "user", "content": user]
             ],
-            "stream": false
+            "stream": stream
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        return req
+    }
 
+    private func callOpenAICompatible(baseURL: String, apiKey: String, model: String, system: String, user: String) async throws -> String {
+        let req = try buildOpenAIRequest(baseURL: baseURL, apiKey: apiKey, model: model, system: system, user: user, stream: false)
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -107,7 +271,6 @@ final class AIService: ObservableObject {
             if let content = msg["content"] as? String, !content.isEmpty {
                 return content
             }
-            // 有些兼容接口把 content 返回成 parts 数组。
             if let parts = msg["content"] as? [[String: Any]] {
                 let text = parts.compactMap { $0["text"] as? String }.joined()
                 if !text.isEmpty { return text }
@@ -119,8 +282,74 @@ final class AIService: ObservableObject {
         throw Self.httpError(status: status, data: data, json: json)
     }
 
-    /// Base URL 归一化：去空格/尾斜杠；填了完整 /chat/completions 就不重复拼；
-    /// 没写 https:// 自动补。DeepSeek 填 https://api.deepseek.com/v1 即可。
+    private func streamOpenAICompatible(
+        baseURL: String,
+        apiKey: String,
+        model: String,
+        system: String,
+        user: String,
+        onDelta: @MainActor @escaping (String) -> Void
+    ) async throws -> String {
+        let req = try buildOpenAIRequest(baseURL: baseURL, apiKey: apiKey, model: model, system: system, user: user, stream: true)
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+
+        if !(200..<300).contains(status) {
+            var errorData = Data()
+            for try await byte in bytes {
+                errorData.append(byte)
+                if errorData.count >= 4096 { break }
+            }
+            let json = try? JSONSerialization.jsonObject(with: errorData) as? [String: Any]
+            throw Self.httpError(status: status, data: errorData, json: json)
+        }
+
+        var fullText = ""
+        var rawFallback = ""
+
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            if trimmed.hasPrefix("data:") {
+                let payloadStr = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if payloadStr == "[DONE]" { break }
+                guard let data = payloadStr.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let choices = json["choices"] as? [[String: Any]],
+                      let first = choices.first else {
+                    continue
+                }
+                if let delta = first["delta"] as? [String: Any] {
+                    let piece = (delta["content"] as? String) ?? (delta["reasoning_content"] as? String) ?? ""
+                    if !piece.isEmpty {
+                        fullText += piece
+                        onDelta(piece)
+                    }
+                } else if let msg = first["message"] as? [String: Any],
+                          let content = msg["content"] as? String, !content.isEmpty {
+                    fullText += content
+                    onDelta(content)
+                }
+            } else {
+                rawFallback += trimmed
+            }
+        }
+
+        if fullText.isEmpty, let data = rawFallback.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let choices = json["choices"] as? [[String: Any]],
+               let msg = choices.first?["message"] as? [String: Any],
+               let content = msg["content"] as? String, !content.isEmpty {
+                onDelta(content)
+                return content
+            }
+            throw Self.httpError(status: status, data: data, json: json)
+        }
+        return fullText
+    }
+
     static func chatCompletionsURL(from baseURL: String) throws -> URL {
         var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while base.hasSuffix("/") { base.removeLast() }
@@ -137,7 +366,6 @@ final class AIService: ObservableObject {
         return url
     }
 
-    /// 把真实失败原因带出来：状态码 + 接口 error.message，没有就带返回片段。
     static func httpError(status: Int, data: Data, json: [String: Any]?) -> NSError {
         var detail = ""
         if let err = json?["error"] as? [String: Any], let msg = err["message"] as? String {
@@ -161,29 +389,93 @@ final class AIService: ObservableObject {
         return NSError(domain: "AIService", code: status, userInfo: [NSLocalizedDescriptionKey: text])
     }
 
-    private func callGeminiNative(apiKey: String, model: String, system: String, user: String) async throws -> String {
-        let urlStr = "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)"
-        guard let url = URL(string: urlStr) else { throw URLError(.badURL) }
+    private func buildGeminiRequest(apiKey: String, model: String, system: String, user: String, stream: Bool) throws -> URLRequest {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw NSError(domain: "AIService", code: 401, userInfo: [NSLocalizedDescriptionKey: "Gemini API Key 为空"])
+        }
+        guard !trimmedModel.isEmpty,
+              let encodedModel = trimmedModel.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
+            throw NSError(domain: "AIService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Gemini 模型名称格式有误"])
+        }
+        let endpoint = stream ? "streamGenerateContent?alt=sse" : "generateContent"
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(encodedModel):\(endpoint)") else {
+            throw NSError(domain: "AIService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Gemini 请求地址无效"])
+        }
 
-        var req = URLRequest(url: url)
+        var req = URLRequest(url: url, timeoutInterval: 90)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(trimmedKey, forHTTPHeaderField: "x-goog-api-key")
 
         let payload: [String: Any] = [
             "system_instruction": ["parts": [["text": system]]],
             "contents": [["parts": [["text": user]]]]
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        return req
+    }
 
+    private func callGeminiNative(apiKey: String, model: String, system: String, user: String) async throws -> String {
+        let req = try buildGeminiRequest(apiKey: apiKey, model: model, system: system, user: user, stream: false)
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let candidates = json["candidates"] as? [[String: Any]],
-           let content = candidates.first?["content"] as? [String: Any],
-           let parts = content["parts"] as? [[String: Any]],
-           let text = parts.first?["text"] as? String {
-            return text
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+
+        if let candidates = json?["candidates"] as? [[String: Any]] {
+            if let content = candidates.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]] {
+                let text = parts.compactMap { $0["text"] as? String }.joined()
+                if !text.isEmpty { return text }
+            }
+            if let finishReason = candidates.first?["finishReason"] as? String, finishReason != "STOP" {
+                throw NSError(domain: "AIService", code: status, userInfo: [NSLocalizedDescriptionKey: "Gemini 未返回内容（原因：\(finishReason)）"])
+            }
         }
-        throw Self.httpError(status: status, data: data, json: try? JSONSerialization.jsonObject(with: data) as? [String: Any])
+        throw Self.httpError(status: status, data: data, json: json)
+    }
+
+    private func streamGeminiNative(
+        apiKey: String,
+        model: String,
+        system: String,
+        user: String,
+        onDelta: @MainActor @escaping (String) -> Void
+    ) async throws -> String {
+        let req = try buildGeminiRequest(apiKey: apiKey, model: model, system: system, user: user, stream: true)
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+
+        if !(200..<300).contains(status) {
+            var errorData = Data()
+            for try await byte in bytes {
+                errorData.append(byte)
+                if errorData.count >= 4096 { break }
+            }
+            let json = try? JSONSerialization.jsonObject(with: errorData) as? [String: Any]
+            throw Self.httpError(status: status, data: errorData, json: json)
+        }
+
+        var fullText = ""
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("data:") else { continue }
+            let payloadStr = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+            guard let data = payloadStr.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let candidates = json["candidates"] as? [[String: Any]],
+                  let content = candidates.first?["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]] else {
+                continue
+            }
+            let chunk = parts.compactMap { $0["text"] as? String }.joined()
+            if !chunk.isEmpty {
+                fullText += chunk
+                onDelta(chunk)
+            }
+        }
+        return fullText
     }
 }

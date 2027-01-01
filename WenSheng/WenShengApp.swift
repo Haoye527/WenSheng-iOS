@@ -8,7 +8,11 @@ struct WenShengApp: App {
     @StateObject private var queueManager = TranscriptionQueueManager()
     @StateObject private var aiService = AIService()
 
-    var sharedModelContainer: ModelContainer = {
+    private let sharedModelContainer: ModelContainer
+    private let containerErrorMessage: String?
+    @State private var showContainerWarning = false
+
+    init() {
         let schema = Schema([
             RecordingItem.self,
             TranscriptSegment.self,
@@ -16,13 +20,21 @@ struct WenShengApp: App {
             AIAnalysisRecord.self,
             BookmarkMarker.self
         ])
-        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
+        let persistentConfig = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
         do {
-            return try ModelContainer(for: schema, configurations: [config])
+            self.sharedModelContainer = try ModelContainer(for: schema, configurations: [persistentConfig])
+            self.containerErrorMessage = nil
         } catch {
-            fatalError("Could not create ModelContainer: \(error)")
+            // 数据库异常或结构迁移失败时降级到内存库保证应用可打开，避免启动闪退循环
+            let fallbackConfig = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+            if let memoryContainer = try? ModelContainer(for: schema, configurations: [fallbackConfig]) {
+                self.sharedModelContainer = memoryContainer
+                self.containerErrorMessage = "本地数据库加载失败，已临时切换为内存模式（本次会话记录不会持久保存）：\(error.localizedDescription)"
+            } else {
+                fatalError("Could not create ModelContainer: \(error)")
+            }
         }
-    }()
+    }
 
     var body: some Scene {
         WindowGroup {
@@ -31,6 +43,16 @@ struct WenShengApp: App {
                 .environmentObject(modelManager)
                 .environmentObject(queueManager)
                 .environmentObject(aiService)
+                .onAppear {
+                    if containerErrorMessage != nil {
+                        showContainerWarning = true
+                    }
+                }
+                .alert("数据库提示", isPresented: $showContainerWarning) {
+                    Button("知道了", role: .cancel) {}
+                } message: {
+                    Text(containerErrorMessage ?? "")
+                }
         }
         .modelContainer(sharedModelContainer)
     }

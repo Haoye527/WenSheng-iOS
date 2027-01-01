@@ -6,6 +6,27 @@
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
     <string>闻声</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>Audio and Media</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.audio</string>
+                <string>public.mpeg-4-audio</string>
+                <string>com.apple.m4a-audio</string>
+                <string>public.mp3</string>
+                <string>com.microsoft.waveform-audio</string>
+                <string>public.aiff-audio</string>
+                <string>com.apple.coreaudio-format</string>
+                <string>public.audiovisual-content</string>
+                <string>public.movie</string>
+            </array>
+        </dict>
+    </array>
     <key>CFBundleExecutable</key>
     <string>$(EXECUTABLE_NAME)</string>
     <key>CFBundleIdentifier</key>
@@ -22,11 +43,15 @@
     <string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>LSSupportsOpeningDocumentsInPlace</key>
+    <false/>
     <key>NSMicrophoneUsageDescription</key>
     <string>闻声需要使用麦克风进行全天候语音记录与离线文字转写。</string>
     <key>NSRemindersFullAccessUsageDescription</key>
     <string>闻声可以将 AI 提取的待办事项一键同步到你的系统提醒事项中。</string>
     <key>NSSupportsLiveActivities</key>
+    <true/>
+    <key>UIFileSharingEnabled</key>
     <true/>
     <key>UIBackgroundModes</key>
     <array>

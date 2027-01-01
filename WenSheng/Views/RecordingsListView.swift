@@ -13,6 +13,7 @@ struct RecordingsListView: View {
 
     @State private var searchText = ""
     @State private var showImporter = false
+    @State private var importError: String?
 
     private var filteredRecordings: [RecordingItem] {
         guard !searchText.isEmpty else { return recordings }
@@ -40,10 +41,18 @@ struct RecordingsListView: View {
             }
             .fileImporter(
                 isPresented: $showImporter,
-                allowedContentTypes: [.audio],
+                allowedContentTypes: [.audio, .mpeg4Audio, .mp3, .wav, .aiff, .movie],
                 allowsMultipleSelection: false,
                 onCompletion: handleImportResult
             )
+            .alert("导入失败", isPresented: Binding(
+                get: { importError != nil },
+                set: { if !$0 { importError = nil } }
+            )) {
+                Button("确定", role: .cancel) { importError = nil }
+            } message: {
+                Text(importError ?? "")
+            }
         }
     }
 
@@ -78,6 +87,7 @@ struct RecordingsListView: View {
         .swipeActions(edge: .leading) {
             Button {
                 item.isStarred.toggle()
+                try? modelContext.save()
             } label: {
                 Label(starTitle, systemImage: starIcon)
             }
@@ -85,7 +95,7 @@ struct RecordingsListView: View {
         }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
-                modelContext.delete(item)
+                deleteRecording(item)
             } label: {
                 Label("删除", systemImage: "trash")
             }
@@ -98,15 +108,24 @@ struct RecordingsListView: View {
             }
             Button {
                 item.isStarred.toggle()
+                try? modelContext.save()
             } label: {
                 Label(contextStarTitle, systemImage: "star")
             }
             Button(role: .destructive) {
-                modelContext.delete(item)
+                deleteRecording(item)
             } label: {
                 Label("删除记录", systemImage: "trash")
             }
         }
+    }
+
+    private func deleteRecording(_ item: RecordingItem) {
+        if let url = item.audioFileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
+        modelContext.delete(item)
+        try? modelContext.save()
     }
 
     private var floatingRecordButton: some View {
@@ -129,17 +148,23 @@ struct RecordingsListView: View {
     }
 
     private func handleImportResult(_ result: Result<[URL], Error>) {
-        guard case .success(let urls) = result, let url = urls.first else { return }
-        if let imported = try? recorder.importAudio(from: url) {
-            let title = url.deletingPathExtension().lastPathComponent
-            let item = RecordingItem(
-                title: title,
-                duration: imported.duration,
-                audioFileName: imported.fileName,
-                languageCode: "auto"
-            )
-            modelContext.insert(item)
-            queueManager.enqueue(item: item, modelManager: modelManager)
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            Task {
+                do {
+                    try await queueManager.importAudioURL(
+                        url,
+                        recorder: recorder,
+                        modelManager: modelManager,
+                        modelContext: modelContext
+                    )
+                } catch {
+                    importError = error.localizedDescription
+                }
+            }
+        case .failure(let error):
+            importError = error.localizedDescription
         }
     }
 }

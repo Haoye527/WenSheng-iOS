@@ -1,5 +1,6 @@
 import Foundation
 import Combine
+import SwiftData
 
 @MainActor
 final class TranscriptionQueueManager: ObservableObject {
@@ -7,8 +8,12 @@ final class TranscriptionQueueManager: ObservableObject {
     @Published var progress: Double = 0
     @Published var missingModel: OfflineModelID?
     @Published var pendingItem: RecordingItem?
+    @Published var queuedCount: Int = 0
 
-    var isBusy: Bool { activeTitle != nil }
+    private var waitingQueue: [RecordingItem] = []
+    private var isRunningTask = false
+
+    var isBusy: Bool { activeTitle != nil || pendingItem != nil }
 
     /// 这条录音转写需要的模型：具体语种要对应语言包；自动识别要 TinyLID + 至少一个语言包；都要 VAD。
     private func missingModels(for item: RecordingItem, modelManager: ModelDownloadManager) -> [OfflineModelID] {
@@ -25,15 +30,32 @@ final class TranscriptionQueueManager: ObservableObject {
     }
 
     func enqueue(item: RecordingItem, modelManager: ModelDownloadManager) {
-        let missing = missingModels(for: item, modelManager: modelManager)
-        if let first = missing.first {
-            self.activeTitle = item.title
-            self.missingModel = first
-            self.pendingItem = item
-            self.progress = 0
+        if pendingItem?.id == item.id || waitingQueue.contains(where: { $0.id == item.id }) {
             return
         }
-        startTranscription(item: item, modelManager: modelManager)
+        waitingQueue.append(item)
+        queuedCount = waitingQueue.count
+        processNextIfNeeded(modelManager: modelManager)
+    }
+
+    func importAudioURL(
+        _ url: URL,
+        recorder: AudioRecorderService,
+        modelManager: ModelDownloadManager,
+        modelContext: ModelContext
+    ) async throws {
+        let imported = try await recorder.importAudio(from: url)
+        let title = url.deletingPathExtension().lastPathComponent
+        let item = RecordingItem(
+            title: title.isEmpty ? "导入音频" : title,
+            duration: imported.duration,
+            audioFileName: imported.fileName,
+            languageCode: "auto"
+        )
+        item.waveformSamples = imported.waveform
+        modelContext.insert(item)
+        try? modelContext.save()
+        enqueue(item: item, modelManager: modelManager)
     }
 
     func downloadMissingAndResume(modelManager: ModelDownloadManager) {
@@ -52,13 +74,46 @@ final class TranscriptionQueueManager: ObservableObject {
         }
     }
 
+    /// 跳过当前因缺模型暂停的任务，继续队列中的下一条。
+    func skipCurrentMissing(modelManager: ModelDownloadManager) {
+        pendingItem = nil
+        missingModel = nil
+        activeTitle = nil
+        progress = 0
+        processNextIfNeeded(modelManager: modelManager)
+    }
+
+    private func processNextIfNeeded(modelManager: ModelDownloadManager) {
+        guard !isRunningTask, missingModel == nil, pendingItem == nil else { return }
+        guard !waitingQueue.isEmpty else {
+            activeTitle = nil
+            queuedCount = 0
+            return
+        }
+        let next = waitingQueue.removeFirst()
+        queuedCount = waitingQueue.count
+
+        let missing = missingModels(for: next, modelManager: modelManager)
+        if let first = missing.first {
+            self.activeTitle = next.title
+            self.missingModel = first
+            self.pendingItem = next
+            self.progress = 0
+            return
+        }
+        startTranscription(item: next, modelManager: modelManager)
+    }
+
     private func startTranscription(item: RecordingItem, modelManager: ModelDownloadManager) {
-        self.activeTitle = item.title
-        self.progress = 0.15
+        isRunningTask = true
+        pendingItem = item
+        activeTitle = item.title
+        progress = 0.15
 
         Task {
             guard let url = item.audioFileURL else {
-                self.activeTitle = nil
+                item.segments = [TranscriptSegment(startTime: 0, endTime: item.duration, text: "转写失败：找不到音频文件")]
+                finishCurrentItem(item, modelManager: modelManager)
                 return
             }
             self.progress = 0.45
@@ -68,19 +123,29 @@ final class TranscriptionQueueManager: ObservableObject {
                     languageCode: item.languageCode,
                     modelDirectory: modelManager.modelsDirectory
                 )
-                self.progress = 0.9
+                self.progress = 0.85
                 item.segments = result.segments
                 if let detected = result.detectedLanguage {
                     item.languageCode = detected
                 }
-                // 原音频保留，边听边看；清理只走设置一键清理。
-                try? await Task.sleep(nanoseconds: 300_000_000)
+                if url.pathExtension.lowercased() == "caf",
+                   let m4aURL = await AudioRecorderService.compressCAFToM4A(at: url) {
+                    item.audioFileName = m4aURL.lastPathComponent
+                }
+                self.progress = 0.95
             } catch {
                 item.segments = [TranscriptSegment(startTime: 0, endTime: item.duration, text: "转写失败：\(error.localizedDescription)")]
             }
-            self.progress = 1.0
-            self.activeTitle = nil
-            self.pendingItem = nil
+            try? item.modelContext?.save()
+            finishCurrentItem(item, modelManager: modelManager)
         }
+    }
+
+    private func finishCurrentItem(_ item: RecordingItem, modelManager: ModelDownloadManager) {
+        self.progress = 1.0
+        self.isRunningTask = false
+        self.pendingItem = nil
+        self.activeTitle = nil
+        self.processNextIfNeeded(modelManager: modelManager)
     }
 }

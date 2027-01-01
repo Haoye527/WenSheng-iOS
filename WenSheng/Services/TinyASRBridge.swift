@@ -4,29 +4,100 @@ import Compression
 
 /// TinyASR 桥接层。TINYASR_LINKED 时走上游真实 C API（dkaraush/tinyasr）：
 /// tinyasr_load_file 加载解压后的 zh.tzf + silero_vad.onnx，
-/// tinyasr_file_new 单语言识别，push 16kHz 单声道 float，
+/// tinyasr_file_new 单语言识别，流式喂入 16kHz 单声道 float，
 /// finish 后用 tinyasr_file_next 逐段读 JSON。
 /// 没链接 libtinyasr.a 时保留备用引擎，保证界面能先跑起来。
 final class TinyASRBridge {
     static let shared = TinyASRBridge()
     private init() {}
 
-    private struct RawSegment: Sendable {
-        var start: Double
-        var end: Double
-        var text: String
+    struct ASRWordToken: Sendable {
+        let text: String
+        let start: Double
+        let end: Double
+        let join: Bool
+    }
+
+    struct ASRSegment: Sendable {
+        let start: Double
+        let end: Double
+        let text: String
+    }
+
+    private static let lidCacheLock = NSLock()
+    private static var cachedLIDPath: String?
+    private static var cachedLIDData: Data?
+    private static var cachedVADPath: String?
+    private static var cachedVADData: Data?
+
+    /// 统一的词拼接逻辑（英文字母/数字间自动补空格，中文/标点尊重 join 标记）。
+    static func appendWord(_ word: String, join: Bool, to text: inout String) {
+        if !text.isEmpty, !join,
+           let last = text.last, last.isASCII, last.isLetter || last.isNumber,
+           let first = word.first, first.isASCII, first.isLetter || first.isNumber {
+            text += " "
+        }
+        text += word
+    }
+
+    static func parseWordTokens(from json: String) -> [ASRWordToken] {
+        guard let data = json.data(using: .utf8),
+              let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return parseWordTokens(from: array)
+    }
+
+    static func parseWordTokens(from items: [[String: Any]]) -> [ASRWordToken] {
+        items.compactMap { item in
+            guard let text = item["text"] as? String, !text.isEmpty else { return nil }
+            let start = (item["start"] as? NSNumber)?.doubleValue ?? 0
+            let end = (item["end"] as? NSNumber)?.doubleValue ?? start
+            let join = (item["join"] as? NSNumber)?.boolValue ?? false
+            return ASRWordToken(text: text, start: start, end: end, join: join)
+        }
+    }
+
+    /// 统一的逐词成段逻辑（供实时预览和离线转写共用）：句末标点、停顿超过 1.5 秒或段长超过 20 秒断段。
+    static func groupWords(_ words: [ASRWordToken]) -> [ASRSegment] {
+        var segments: [ASRSegment] = []
+        var currentText = ""
+        var currentStart: Double?
+        var currentEnd: Double = 0
+        var previousEnd: Double?
+
+        func flush() {
+            let text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let start = currentStart, !text.isEmpty {
+                segments.append(ASRSegment(start: start, end: max(currentEnd, start), text: text))
+            }
+            currentText = ""
+            currentStart = nil
+        }
+
+        for word in words {
+            if let prev = previousEnd, word.start - prev > 1.5, currentStart != nil {
+                flush()
+            }
+            if currentStart == nil { currentStart = word.start }
+
+            appendWord(word.text, join: word.join, to: &currentText)
+            currentEnd = word.end
+            previousEnd = word.end
+
+            let sentenceEnd = word.text.hasSuffix("。") || word.text.hasSuffix("！") || word.text.hasSuffix("？")
+                || word.text.hasSuffix(".") || word.text.hasSuffix("!") || word.text.hasSuffix("?")
+            if let start = currentStart, sentenceEnd || (word.end - start > 20) {
+                flush()
+            }
+        }
+        flush()
+        return segments
     }
 
     /// 返回逐字稿和实际使用的语言代码（自动识别时是 TinyLID 定下的语种）。
     func transcribe(audioURL: URL, languageCode: String, modelDirectory: URL) async throws -> (segments: [TranscriptSegment], detectedLanguage: String?) {
-        let samples = try loadPCM16kMono(url: audioURL)
-        guard !samples.isEmpty else {
-            throw NSError(domain: "TinyASR", code: -2,
-                          userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
-        }
-
         #if TINYASR_LINKED
-        // 定语种：具体代码直接用对应语言包；auto 先用 TinyLID 在已下载语言里选。
         var effectiveCode = Self.tinyASRLanguageCode(for: languageCode)
         var detected: String? = nil
         if languageCode == "auto" {
@@ -38,7 +109,13 @@ final class TinyASRBridge {
                               userInfo: [NSLocalizedDescriptionKey: "还没有已下载的语言模型，请先在设置下载"])
             }
             let candidates = downloadedPacks.flatMap { $0.languages.map { $0.code } }
-            let lidSamples = Array(samples.prefix(16000 * 30))
+            let lidSamples = try await Task.detached(priority: .userInitiated) {
+                try Self.loadPCM16kPrefix(url: audioURL, maxSamples: 16000 * 30)
+            }.value
+            guard !lidSamples.isEmpty else {
+                throw NSError(domain: "TinyASR", code: -2,
+                              userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
+            }
             let found = await Task.detached(priority: .userInitiated) {
                 Self.detectLanguage(samples: lidSamples, candidates: candidates, modelDirectory: modelDirectory)
             }.value
@@ -57,29 +134,35 @@ final class TinyASRBridge {
                           userInfo: [NSLocalizedDescriptionKey: "模型文件缺失：\((path as NSString).lastPathComponent)，请先在设置里下载「\(pack.title)」和 VAD"])
         }
 
-        // 原生调用会阻塞，放到后台线程，别卡主线程和界面。
-        let raw = try await Task.detached(priority: .userInitiated) { () throws -> [RawSegment] in
-            try Self.transcribeNative(samples: samples, lang: lang, modelPath: modelPath, vadPath: vadPath)
+        let (raw, totalSeconds) = try await Task.detached(priority: .userInitiated) { () throws -> ([ASRSegment], Double) in
+            try Self.transcribeNativeStreaming(audioURL: audioURL, lang: lang, modelPath: modelPath, vadPath: vadPath)
         }.value
 
+        if totalSeconds <= 0 {
+            throw NSError(domain: "TinyASR", code: -2,
+                          userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
+        }
         if raw.isEmpty {
             return ([TranscriptSegment(startTime: 0,
-                                      endTime: Double(samples.count) / 16000.0,
+                                      endTime: totalSeconds,
                                       text: "（未识别到语音）")], detected)
         }
         return (raw.map { TranscriptSegment(startTime: $0.start, endTime: $0.end, text: $0.text) }, detected)
         #else
-        // 备用引擎：没链接 libtinyasr.a 时的占位，界面联调用。
-        try await Task.sleep(nanoseconds: 1_200_000_000)
-        let duration = max(Double(samples.count) / 16000.0, 10.0)
+        let preview = try Self.loadPCM16kPrefix(url: audioURL, maxSamples: 16000 * 30)
+        guard !preview.isEmpty else {
+            throw NSError(domain: "TinyASR", code: -2,
+                          userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
+        }
+        try await Task.sleep(nanoseconds: 800_000_000)
+        let duration = max(Double(preview.count) / 16000.0, 10.0)
         return ([
-            TranscriptSegment(startTime: 0, endTime: duration * 0.45, text: "（备用引擎）已完成 16kHz PCM 解码，真转写未链接。"),
-            TranscriptSegment(startTime: duration * 0.45, endTime: duration, text: "链接 libtinyasr.a 并下载语言模型后，这里输出 TinyASR 离线逐字稿。")
+            TranscriptSegment(startTime: 0, endTime: duration * 0.45, text: "（备用引擎）已完成 16kHz PCM 流式解码，真转写未链接。"),
+            TranscriptSegment(startTime: duration * 0.45, endTime: duration, text: "通过 GitHub Actions 编译链接 libtinyasr.a 并下载模型后，这里输出 TinyASR 离线逐字稿。")
         ], nil)
         #endif
     }
 
-    /// App 内语言代码 → TinyASR 语言代码。一次识别只能一个，中文简体是 zh-Hans。
     static func tinyASRLanguageCode(for code: String) -> String {
         switch code.lowercased() {
         case "zh", "zh-hans", "zh-cn", "cmn":
@@ -90,19 +173,39 @@ final class TinyASRBridge {
             return "ku-Kurmanji"
         case "uz":
             return "uz-Latn"
+        case "no", "nb":
+            return "no-Bokmål"
+        case "nn":
+            return "no-Nynorsk"
         default:
             return code
         }
     }
 
-    /// TinyLID 语种识别：在候选语言里选最像的。模型/VAD 缺失或没人声返回 nil。
-    /// samples 为 16kHz 单声道 float；阻塞调用，放后台线程跑。
+    private static func cachedModelBytes(path: URL, isLID: Bool) -> Data? {
+        lidCacheLock.lock()
+        defer { lidCacheLock.unlock() }
+        if isLID {
+            if cachedLIDPath == path.path, let data = cachedLIDData { return data }
+            guard let data = try? Data(contentsOf: path), !data.isEmpty else { return nil }
+            cachedLIDPath = path.path
+            cachedLIDData = data
+            return data
+        } else {
+            if cachedVADPath == path.path, let data = cachedVADData { return data }
+            guard let data = try? Data(contentsOf: path), !data.isEmpty else { return nil }
+            cachedVADPath = path.path
+            cachedVADData = data
+            return data
+        }
+    }
+
     static func detectLanguage(samples: [Float], candidates: [String], modelDirectory: URL) -> String? {
         #if TINYASR_LINKED
         let lidPath = modelDirectory.appendingPathComponent(OfflineModelID.lid.localFileName)
         let vadPath = modelDirectory.appendingPathComponent(OfflineModelID.vad.localFileName)
-        guard let lidData = try? Data(contentsOf: lidPath), !lidData.isEmpty,
-              let vadData = try? Data(contentsOf: vadPath), !vadData.isEmpty,
+        guard let lidData = cachedModelBytes(path: lidPath, isLID: true),
+              let vadData = cachedModelBytes(path: vadPath, isLID: false),
               !samples.isEmpty else {
             return nil
         }
@@ -137,7 +240,7 @@ final class TinyASRBridge {
     }
 
     #if TINYASR_LINKED
-    private static func transcribeNative(samples: [Float], lang: String, modelPath: String, vadPath: String) throws -> [RawSegment] {
+    private static func transcribeNativeStreaming(audioURL: URL, lang: String, modelPath: String, vadPath: String) throws -> ([ASRSegment], Double) {
         var err = [CChar](repeating: 0, count: 512)
         guard let models = tinyasr_load_file(modelPath, vadPath, &err, err.count) else {
             throw NSError(domain: "TinyASR", code: -4,
@@ -145,7 +248,6 @@ final class TinyASRBridge {
         }
         defer { tinyasr_free(models) }
 
-        // 性能核大致一半，夹在 2...4 之间；混大小核反而慢（上游头文件说明）。
         let threads = UInt32(min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2)))
         tinyasr_set_threads(models, threads)
 
@@ -156,130 +258,223 @@ final class TinyASRBridge {
         }
         defer { tinyasr_file_free(file) }
 
-        var words: [(text: String, start: Double, end: Double, join: Bool)] = []
+        var words: [ASRWordToken] = []
 
         func drain() {
             while let raw = tinyasr_file_next(file) {
-                // 返回的字符串归对象所有，下一次调用就失效，立刻拷贝。
                 let json = String(cString: raw)
-                words.append(contentsOf: parseWords(json))
+                words.append(contentsOf: parseWordTokens(from: json))
             }
         }
 
-        // 分块喂音频（每块 1 秒），边喂边取已就绪的段。
-        let chunkSize = 16000
-        samples.withUnsafeBufferPointer { buffer in
-            guard let base = buffer.baseAddress else { return }
-            var offset = 0
-            while offset < buffer.count {
-                let count = min(chunkSize, buffer.count - offset)
-                tinyasr_file_push(file, base + offset, count)
-                offset += count
-                drain()
-            }
+        var totalSamples = 0
+        try streamPCM16kMono(url: audioURL) { chunk in
+            guard let base = chunk.baseAddress, chunk.count > 0 else { return }
+            totalSamples += chunk.count
+            tinyasr_file_push(file, base, chunk.count)
+            drain()
         }
         tinyasr_file_finish(file)
         drain()
 
-        return groupWords(words)
-    }
-
-    /// tinyasr_file_next 返回 JSON 数组：[{"text":"你","start":0.52,"end":0.9,"join":true}, ...]
-    private static func parseWords(_ json: String) -> [(text: String, start: Double, end: Double, join: Bool)] {
-        guard let data = json.data(using: .utf8),
-              let array = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return []
-        }
-        return array.compactMap { item in
-            guard let text = item["text"] as? String, !text.isEmpty else { return nil }
-            let start = (item["start"] as? NSNumber)?.doubleValue ?? 0
-            let end = (item["end"] as? NSNumber)?.doubleValue ?? start
-            let join = (item["join"] as? NSNumber)?.boolValue ?? false
-            return (text: text, start: start, end: end, join: join)
-        }
-    }
-
-    /// 把逐字/逐词结果并成段：句末标点、停顿超过 1.5 秒或段长超过 20 秒就断段。
-    private static func groupWords(_ words: [(text: String, start: Double, end: Double, join: Bool)]) -> [RawSegment] {
-        var segments: [RawSegment] = []
-        var currentText = ""
-        var currentStart: Double?
-        var currentEnd: Double = 0
-        var previousEnd: Double?
-
-        func flush() {
-            let text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let start = currentStart, !text.isEmpty {
-                segments.append(RawSegment(start: start, end: max(currentEnd, start), text: text))
-            }
-            currentText = ""
-            currentStart = nil
-        }
-
-        for word in words {
-            if let prev = previousEnd, word.start - prev > 1.5, currentStart != nil {
-                flush()
-            }
-            if currentStart == nil { currentStart = word.start }
-
-            if !currentText.isEmpty, !word.join,
-               let last = currentText.last, last.isASCII, last.isLetter || last.isNumber,
-               let first = word.text.first, first.isASCII, first.isLetter || first.isNumber {
-                currentText += " "
-            }
-            currentText += word.text
-            currentEnd = word.end
-            previousEnd = word.end
-
-            let sentenceEnd = word.text.hasSuffix("。") || word.text.hasSuffix("！") || word.text.hasSuffix("？")
-                || word.text.hasSuffix(".") || word.text.hasSuffix("!") || word.text.hasSuffix("?")
-            if sentenceEnd || (currentStart != nil && word.end - currentStart! > 20) {
-                flush()
-            }
-        }
-        flush()
-        return segments
+        return (groupWords(words), Double(totalSamples) / 16000.0)
     }
     #endif
 
-    private func loadPCM16kMono(url: URL) throws -> [Float] {
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
-        let file = try AVAudioFile(forReading: url)
-        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: file.processingFormat, to: targetFormat) else {
-            return []
+    private static func loadPCM16kPrefix(url: URL, maxSamples: Int) throws -> [Float] {
+        var result: [Float] = []
+        result.reserveCapacity(min(maxSamples, 16000 * 30))
+        try streamPCM16kMono(url: url, maxSamples: maxSamples) { chunk in
+            result.append(contentsOf: chunk)
         }
+        return result
+    }
 
-        let capacity = AVAudioFrameCount(Double(file.length) * (16000.0 / file.processingFormat.sampleRate)) + 1024
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return [] }
+    static func extractWaveformPreview(url: URL, targetPoints: Int = 240) -> [Float] {
+        var blockLevels: [Float] = []
+        let bucketSamples = 1600
+        var accSum: Float = 0
+        var accCount = 0
+        try? streamPCM16kMono(url: url, maxSamples: 16000 * 600) { chunk in
+            for sample in chunk {
+                accSum += sample * sample
+                accCount += 1
+                if accCount >= bucketSamples {
+                    let rms = sqrt(accSum / Float(accCount))
+                    blockLevels.append(min(max(rms * 8, 0.05), 1.0))
+                    accSum = 0
+                    accCount = 0
+                }
+            }
+        }
+        guard !blockLevels.isEmpty else { return [] }
+        if blockLevels.count <= targetPoints { return blockLevels }
+        let strideStep = Double(blockLevels.count) / Double(targetPoints)
+        return (0..<targetPoints).map { idx in
+            let pos = min(blockLevels.count - 1, Int(Double(idx) * strideStep))
+            return blockLevels[pos]
+        }
+    }
 
-        var error: NSError?
-        converter.convert(to: outputBuffer, error: &error) { _, outStatus in
-            let inputBuffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096)!
-            do {
-                try file.read(into: inputBuffer)
-                outStatus.pointee = inputBuffer.frameLength > 0 ? .haveData : .endOfStream
-                return inputBuffer
-            } catch {
-                outStatus.pointee = .endOfStream
-                return nil
+    private static func streamPCM16kMono(
+        url: URL,
+        maxSamples: Int? = nil,
+        onChunk: (UnsafeBufferPointer<Float>) -> Void
+    ) throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        if (try? streamWithAssetReader(url: url, maxSamples: maxSamples, onChunk: onChunk)) == true {
+            return
+        }
+        try streamWithAudioFile(url: url, maxSamples: maxSamples, onChunk: onChunk)
+    }
+
+    private static func streamWithAssetReader(
+        url: URL,
+        maxSamples: Int?,
+        onChunk: (UnsafeBufferPointer<Float>) -> Void
+    ) throws -> Bool {
+        let asset = AVURLAsset(url: url)
+        let audioTracks = asset.tracks(withMediaType: .audio)
+        guard !audioTracks.isEmpty else { return false }
+
+        let reader = try AVAssetReader(asset: asset)
+        let outputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 16000,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        let output = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: outputSettings)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return false }
+        reader.add(output)
+        guard reader.startReading() else { return false }
+
+        var delivered = 0
+        var scratch: [Float] = []
+
+        while reader.status == .reading {
+            if let maxSamples, delivered >= maxSamples {
+                reader.cancelReading()
+                break
+            }
+            guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
+            defer { CMSampleBufferInvalidate(sampleBuffer) }
+
+            guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+            let totalLength = CMBlockBufferGetDataLength(blockBuffer)
+            let totalFloats = totalLength / MemoryLayout<Float>.size
+            guard totalFloats > 0 else { continue }
+
+            let count = maxSamples.map { min(totalFloats, $0 - delivered) } ?? totalFloats
+            guard count > 0 else { continue }
+
+            if scratch.count < count {
+                scratch = [Float](repeating: 0, count: count)
+            }
+            let copyBytes = count * MemoryLayout<Float>.size
+            let status = scratch.withUnsafeMutableBytes { rawBuf in
+                CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: copyBytes, destination: rawBuf.baseAddress!)
+            }
+            if status == kCMBlockBufferNoErr {
+                scratch.withUnsafeBufferPointer { buf in
+                    if let base = buf.baseAddress {
+                        onChunk(UnsafeBufferPointer(start: base, count: count))
+                    }
+                }
+                delivered += count
             }
         }
 
-        guard let ptr = outputBuffer.floatChannelData?[0] else { return [] }
-        return Array(UnsafeBufferPointer(start: ptr, count: Int(outputBuffer.frameLength)))
+        if reader.status == .failed {
+            return delivered > 0
+        }
+        return delivered > 0
+    }
+
+    private static func streamWithAudioFile(
+        url: URL,
+        maxSamples: Int?,
+        onChunk: (UnsafeBufferPointer<Float>) -> Void
+    ) throws {
+        let file = try AVAudioFile(forReading: url)
+        guard let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false),
+              let converter = AVAudioConverter(from: file.processingFormat, to: targetFormat),
+              let inputBuffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096),
+              let outputBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 4096) else {
+            return
+        }
+
+        var reachedEOF = false
+        var delivered = 0
+
+        while !reachedEOF {
+            if let maxSamples, delivered >= maxSamples { break }
+            outputBuffer.frameLength = 0
+            var convError: NSError?
+
+            let status = converter.convert(to: outputBuffer, error: &convError) { _, outStatus in
+                if reachedEOF {
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+                inputBuffer.frameLength = 0
+                do {
+                    try file.read(into: inputBuffer)
+                    if inputBuffer.frameLength > 0 {
+                        outStatus.pointee = .haveData
+                        return inputBuffer
+                    } else {
+                        reachedEOF = true
+                        outStatus.pointee = .endOfStream
+                        return nil
+                    }
+                } catch {
+                    reachedEOF = true
+                    outStatus.pointee = .endOfStream
+                    return nil
+                }
+            }
+
+            if outputBuffer.frameLength > 0, let ptr = outputBuffer.floatChannelData?[0] {
+                var count = Int(outputBuffer.frameLength)
+                if let maxSamples {
+                    count = min(count, maxSamples - delivered)
+                }
+                if count > 0 {
+                    onChunk(UnsafeBufferPointer(start: ptr, count: count))
+                    delivered += count
+                }
+            }
+
+            if status == .error {
+                if let convError { throw convError }
+                break
+            }
+            if status == .endOfStream {
+                break
+            }
+        }
     }
 }
 
-/// 模型真下载：从 Hugging Face 拉 .gz，gzip 解压后落盘。
-/// 状态只看文件在不在，不再默认假装已下载，也不再 sleep 走假进度。
+/// 模型真下载：从 Hugging Face（或可选国内镜像）流式拉取 .gz，支持取消下载与流式 gzip 解压落盘。
 @MainActor
 final class ModelDownloadManager: ObservableObject {
     @Published var downloadedModels: Set<OfflineModelID> = []
     @Published var downloadingProgress: [OfflineModelID: Double] = [:]
     @Published var lastError: String?
+    @Published var useMirror: Bool {
+        didSet { UserDefaults.standard.set(useMirror, forKey: "model_use_hf_mirror") }
+    }
+
+    private var activeTasks: [OfflineModelID: URLSessionDownloadTask] = [:]
 
     init() {
+        self.useMirror = UserDefaults.standard.bool(forKey: "model_use_hf_mirror")
         refreshDownloadedModels()
     }
 
@@ -311,8 +506,14 @@ final class ModelDownloadManager: ObservableObject {
         }
     }
 
+    func cancelDownload(_ model: OfflineModelID) {
+        activeTasks[model]?.cancel()
+        activeTasks.removeValue(forKey: model)
+        downloadingProgress.removeValue(forKey: model)
+    }
+
     func download(_ model: OfflineModelID) async {
-        guard model.isAvailable, let url = model.downloadURL else {
+        guard model.isAvailable, let url = model.downloadURL(useMirror: useMirror) else {
             lastError = "\(model.title) 下载地址缺失"
             return
         }
@@ -321,26 +522,50 @@ final class ModelDownloadManager: ObservableObject {
         downloadingProgress[model] = 0
 
         do {
-            let gzData = try await Self.downloadData(from: url) { [weak self] fraction in
-                Task { @MainActor in
-                    // 下载占 0...0.9，解压落盘占最后 0.1。
-                    self?.downloadingProgress[model] = fraction * 0.9
+            let gzFileURL = try await Self.downloadToTempFile(
+                from: url,
+                onTaskCreated: { [weak self] task in
+                    Task { @MainActor in
+                        self?.activeTasks[model] = task
+                    }
+                },
+                onProgress: { [weak self] fraction in
+                    Task { @MainActor in
+                        if self?.downloadingProgress[model] != nil {
+                            self?.downloadingProgress[model] = fraction * 0.9
+                        }
+                    }
                 }
-            }
+            )
+            defer { try? FileManager.default.removeItem(at: gzFileURL) }
+
+            activeTasks.removeValue(forKey: model)
             downloadingProgress[model] = 0.92
-            let rawData = try await Task.detached(priority: .userInitiated) {
-                try Self.gunzip(gzData)
+            let destURL = localURL(for: model)
+            let tmpOutURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("wensheng-unzip-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: tmpOutURL) }
+
+            let writtenBytes = try await Task.detached(priority: .userInitiated) {
+                try Self.gunzipFile(from: gzFileURL, to: tmpOutURL)
             }.value
-            guard !rawData.isEmpty else {
+            guard writtenBytes > 0 else {
                 throw NSError(domain: "ModelDownload", code: -1,
                               userInfo: [NSLocalizedDescriptionKey: "解压后文件为空"])
             }
-            try rawData.write(to: localURL(for: model), options: [.atomic])
+            if FileManager.default.fileExists(atPath: destURL.path) {
+                try FileManager.default.removeItem(at: destURL)
+            }
+            try FileManager.default.moveItem(at: tmpOutURL, to: destURL)
+
             downloadingProgress.removeValue(forKey: model)
             refreshDownloadedModels()
         } catch {
+            activeTasks.removeValue(forKey: model)
             downloadingProgress.removeValue(forKey: model)
-            lastError = "\(model.title) 下载失败：\(error.localizedDescription)"
+            if (error as? URLError)?.code != .cancelled {
+                lastError = "\(model.title) 下载失败：\(error.localizedDescription)"
+            }
             refreshDownloadedModels()
         }
     }
@@ -350,7 +575,7 @@ final class ModelDownloadManager: ObservableObject {
         refreshDownloadedModels()
     }
 
-    // MARK: - 下载（带真实进度）
+    // MARK: - 下载（带真实进度、取消支持与 HTTP 状态检查）
 
     private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         var onProgress: ((Double) -> Void)?
@@ -365,7 +590,18 @@ final class ModelDownloadManager: ObservableObject {
 
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                         didFinishDownloadingTo location: URL) {
-            // 临时文件回调返回后会被系统删掉，先挪到自己的临时路径。
+            if let http = downloadTask.response as? HTTPURLResponse,
+               !(200..<300).contains(http.statusCode) {
+                try? FileManager.default.removeItem(at: location)
+                continuation?.resume(throwing: NSError(
+                    domain: "ModelDownload",
+                    code: http.statusCode,
+                    userInfo: [NSLocalizedDescriptionKey: "服务器返回 HTTP \(http.statusCode)"]
+                ))
+                continuation = nil
+                return
+            }
+
             let dest = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wensheng-model-\(UUID().uuidString).gz")
             do {
@@ -385,72 +621,149 @@ final class ModelDownloadManager: ObservableObject {
         }
     }
 
-    private nonisolated static func downloadData(from url: URL, onProgress: @escaping (Double) -> Void) async throws -> Data {
+    private nonisolated static func downloadToTempFile(
+        from url: URL,
+        onTaskCreated: @escaping (URLSessionDownloadTask) -> Void,
+        onProgress: @escaping (Double) -> Void
+    ) async throws -> URL {
         let delegate = DownloadDelegate()
         delegate.onProgress = onProgress
-        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 600
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        let fileURL = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+        return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
             delegate.continuation = cont
-            session.downloadTask(with: url).resume()
+            let task = session.downloadTask(with: url)
+            onTaskCreated(task)
+            task.resume()
         }
-        defer { try? FileManager.default.removeItem(at: fileURL) }
-        return try Data(contentsOf: fileURL)
     }
 
-    // MARK: - gzip 解压（Compression 框架，COMPRESSION_ZLIB 吃的是裸 deflate 流）
+    // MARK: - 流式 gzip 解压（恒定 ~128KB 内存占用）
 
-    private nonisolated static func gunzip(_ data: Data) throws -> Data {
-        let bytes = [UInt8](data)
-        guard bytes.count > 18, bytes[0] == 0x1f, bytes[1] == 0x8b, bytes[2] == 8 else {
-            throw NSError(domain: "ModelDownload", code: -2,
-                          userInfo: [NSLocalizedDescriptionKey: "下载到的不是 gzip 文件"])
+    private nonisolated static func gunzipFile(from srcURL: URL, to dstURL: URL) throws -> Int64 {
+        let srcHandle = try FileHandle(forReadingFrom: srcURL)
+        defer { try? srcHandle.close() }
+
+        let fileSize = try srcHandle.seekToEnd()
+        guard fileSize > 18 else { throw gunzipError("文件过小，不是合法 gzip") }
+
+        try srcHandle.seek(toOffset: 0)
+        let headerReadLen = min(Int(fileSize), 65536)
+        guard let headerData = try srcHandle.read(upToCount: headerReadLen) else {
+            throw gunzipError("读取 gzip 头失败")
         }
-        let flags = bytes[3]
+        let headerBytes = [UInt8](headerData)
+        guard headerBytes.count > 10, headerBytes[0] == 0x1f, headerBytes[1] == 0x8b, headerBytes[2] == 8 else {
+            throw gunzipError("下载到的不是 gzip 文件（请检查网络代理或尝试切换镜像）")
+        }
+
+        let flags = headerBytes[3]
         var offset = 10
-        if flags & 0x04 != 0 { // FEXTRA
-            guard offset + 2 <= bytes.count else { throw gunzipError() }
-            let extraLen = Int(bytes[offset]) | (Int(bytes[offset + 1]) << 8)
+        if flags & 0x04 != 0 {
+            guard offset + 2 <= headerBytes.count else { throw gunzipError("gzip FEXTRA 损坏") }
+            let extraLen = Int(headerBytes[offset]) | (Int(headerBytes[offset + 1]) << 8)
             offset += 2 + extraLen
         }
-        if flags & 0x08 != 0 { // FNAME
-            while offset < bytes.count, bytes[offset] != 0 { offset += 1 }
+        if flags & 0x08 != 0 {
+            while offset < headerBytes.count, headerBytes[offset] != 0 { offset += 1 }
             offset += 1
         }
-        if flags & 0x10 != 0 { // FCOMMENT
-            while offset < bytes.count, bytes[offset] != 0 { offset += 1 }
+        if flags & 0x10 != 0 {
+            while offset < headerBytes.count, headerBytes[offset] != 0 { offset += 1 }
             offset += 1
         }
-        if flags & 0x02 != 0 { offset += 2 } // FHCRC
+        if flags & 0x02 != 0 { offset += 2 }
 
-        // 尾部 8 字节：CRC32 + ISIZE（解压后大小，小端）。
-        let trailerStart = bytes.count - 8
-        guard offset < trailerStart else { throw gunzipError() }
-        let isize = Int(bytes[trailerStart + 4])
-            | (Int(bytes[trailerStart + 5]) << 8)
-            | (Int(bytes[trailerStart + 6]) << 16)
-            | (Int(bytes[trailerStart + 7]) << 24)
-        guard isize > 0 else { throw gunzipError() }
+        let trailerStart = Int(fileSize) - 8
+        guard offset < trailerStart else { throw gunzipError("gzip 文件头损坏") }
 
-        let deflate = Array(bytes[offset..<trailerStart])
-        var output = [UInt8](repeating: 0, count: isize)
-        let decoded = deflate.withUnsafeBufferPointer { src in
-            output.withUnsafeMutableBufferPointer { dst in
-                compression_decode_buffer(dst.baseAddress!, isize,
-                                          src.baseAddress!, deflate.count,
-                                          nil, COMPRESSION_ZLIB)
+        try srcHandle.seek(toOffset: UInt64(trailerStart))
+        guard let trailerData = try srcHandle.read(upToCount: 8), trailerData.count == 8 else {
+            throw gunzipError("读取 gzip 校验尾失败")
+        }
+        let trailer = [UInt8](trailerData)
+        let expectedISize = UInt32(trailer[4])
+            | (UInt32(trailer[5]) << 8)
+            | (UInt32(trailer[6]) << 16)
+            | (UInt32(trailer[7]) << 24)
+
+        FileManager.default.createFile(atPath: dstURL.path, contents: nil)
+        let dstHandle = try FileHandle(forWritingTo: dstURL)
+        defer { try? dstHandle.close() }
+
+        try srcHandle.seek(toOffset: UInt64(offset))
+
+        let chunkSize = 65536
+        let srcBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer {
+            srcBuf.deallocate()
+            dstBuf.deallocate()
+        }
+
+        var stream = compression_stream(
+            dst_ptr: dstBuf,
+            dst_size: chunkSize,
+            src_ptr: UnsafePointer(srcBuf),
+            src_size: 0,
+            state: nil
+        )
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            throw gunzipError("初始化解压流失败")
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        stream.src_ptr = UnsafePointer(srcBuf)
+        stream.src_size = 0
+
+        var remaining = trailerStart - offset
+        var totalWritten: Int64 = 0
+
+        while true {
+            if stream.src_size == 0 && remaining > 0 {
+                let toRead = min(chunkSize, remaining)
+                guard let chunk = try srcHandle.read(upToCount: toRead), !chunk.isEmpty else {
+                    throw gunzipError("gzip 数据流提前结束")
+                }
+                chunk.copyBytes(to: srcBuf, count: chunk.count)
+                stream.src_ptr = UnsafePointer(srcBuf)
+                stream.src_size = chunk.count
+                remaining -= chunk.count
+            }
+
+            stream.dst_ptr = dstBuf
+            stream.dst_size = chunkSize
+            let flagsValue: Int32 = (remaining == 0) ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+            let status = compression_stream_process(&stream, flagsValue)
+
+            let produced = chunkSize - stream.dst_size
+            if produced > 0 {
+                try dstHandle.write(contentsOf: Data(bytes: dstBuf, count: produced))
+                totalWritten += Int64(produced)
+            }
+
+            switch status {
+            case COMPRESSION_STATUS_END:
+                guard totalWritten > 0,
+                      UInt32(truncatingIfNeeded: totalWritten) == expectedISize else {
+                    throw gunzipError("gzip 解压大小校验不匹配（\(totalWritten) / \(expectedISize)）")
+                }
+                return totalWritten
+            case COMPRESSION_STATUS_ERROR:
+                throw gunzipError("gzip 流解码失败")
+            default:
+                if produced == 0 && stream.src_size == 0 && remaining == 0 {
+                    throw gunzipError("gzip 流意外终止")
+                }
             }
         }
-        guard decoded == isize else {
-            throw NSError(domain: "ModelDownload", code: -3,
-                          userInfo: [NSLocalizedDescriptionKey: "gzip 解压失败（\(decoded)/\(isize) 字节）"])
-        }
-        return Data(output)
     }
 
-    private nonisolated static func gunzipError() -> NSError {
-        NSError(domain: "ModelDownload", code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "gzip 文件头损坏"])
+    private nonisolated static func gunzipError(_ reason: String) -> NSError {
+        NSError(domain: "ModelDownload", code: -2, userInfo: [NSLocalizedDescriptionKey: reason])
     }
 }
