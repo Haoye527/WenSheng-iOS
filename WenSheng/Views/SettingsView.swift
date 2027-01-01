@@ -8,9 +8,15 @@ struct SettingsView: View {
 
     @State private var apiKeyInput = ""
     @State private var testStatus = ""
+    @FocusState private var focusedField: String?
 
     private var estimatedAudioMB: Double {
-        recordings.filter { !$0.isAudioCleaned }.reduce(0) { $0 + ($1.duration / 60.0) * 1.2 }
+        recordings.reduce(0) { sum, item in
+            guard let url = item.audioFileURL,
+                  let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.doubleValue
+            else { return sum }
+            return sum + size / 1_000_000
+        }
     }
 
     var body: some View {
@@ -51,39 +57,14 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("TinyASR 离线模型按需下载") {
-                    ForEach(OfflineModelID.allCases) { model in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(model.title)
-                                    .font(.subheadline)
-                                Text("\(String(format: "%.1f", model.sizeMB)) MB")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if !model.isAvailable {
-                                Text("未接入")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            } else if modelManager.isDownloaded(model) {
-                                Button("已下载") {
-                                    modelManager.delete(model)
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .tint(.green)
-                            } else if let prog = modelManager.downloadingProgress[model] {
-                                ProgressView(value: prog)
-                                    .frame(width: 64)
-                            } else {
-                                Button("下载") {
-                                    Task { await modelManager.download(model) }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                            }
-                        }
+                Section("辅助模型") {
+                    modelRow(.vad)
+                    modelRow(.lid)
+                }
+
+                Section("TinyASR 语言模型（38 个包，自己选自己下载）") {
+                    ForEach(OfflineModelID.languagePacks) { model in
+                        modelRow(model)
                     }
                     if let lastError = modelManager.lastError {
                         Text(lastError)
@@ -104,16 +85,34 @@ struct SettingsView: View {
 
                     if aiService.selectedProvider == .openai {
                         TextField("模型名称", text: $aiService.openaiModel)
+                        .focused($focusedField, equals: "openaiModel")
+                        .submitLabel(.done)
+                        .onSubmit { focusedField = nil }
                     } else if aiService.selectedProvider == .gemini {
                         TextField("Gemini 模型", text: $aiService.geminiModel)
+                        .focused($focusedField, equals: "geminiModel")
+                        .submitLabel(.done)
+                        .onSubmit { focusedField = nil }
                     } else {
                         TextField("Base URL", text: $aiService.customBaseURL)
                             .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .focused($focusedField, equals: "baseURL")
+                            .submitLabel(.done)
+                            .onSubmit { focusedField = nil }
                         TextField("模型名称", text: $aiService.customModel)
                             .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .focused($focusedField, equals: "customModel")
+                            .submitLabel(.done)
+                            .onSubmit { focusedField = nil }
                     }
 
                     SecureField("输入 API Key（存入 iOS Keychain）", text: $apiKeyInput)
+                        .focused($focusedField, equals: "apiKey")
+                        .submitLabel(.done)
+                        .onSubmit { focusedField = nil }
                         .onChange(of: apiKeyInput) { _, val in
                             aiService.setAPIKey(val, for: aiService.selectedProvider)
                         }
@@ -136,9 +135,56 @@ struct SettingsView: View {
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { focusedField = nil }
+                }
+            }
             .navigationTitle("设置")
             .onAppear {
                 apiKeyInput = aiService.apiKey(for: aiService.selectedProvider)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func modelRow(_ model: OfflineModelID) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(model.title)
+                    .font(.subheadline)
+                Text(model.languages.isEmpty
+                     ? "\(String(format: "%.1f", model.sizeMB)) MB"
+                     : "\(model.languages.map { $0.name }.joined(separator: "、")) · \(String(format: "%.1f", model.sizeMB)) MB")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if modelManager.isDownloaded(model) {
+                Text("已下载")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                Button(role: .destructive) {
+                    modelManager.delete(model)
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            } else if let prog = modelManager.downloadingProgress[model] {
+                ProgressView(value: prog)
+                    .frame(width: 64)
+                Text("\(Int(prog * 100))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                Button("下载") {
+                    Task { await modelManager.download(model) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
             }
         }
     }

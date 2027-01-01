@@ -10,12 +10,25 @@ final class TranscriptionQueueManager: ObservableObject {
 
     var isBusy: Bool { activeTitle != nil }
 
+    /// 这条录音转写需要的模型：具体语种要对应语言包；自动识别要 TinyLID + 至少一个语言包；都要 VAD。
+    private func missingModels(for item: RecordingItem, modelManager: ModelDownloadManager) -> [OfflineModelID] {
+        var missing: [OfflineModelID] = []
+        if item.languageCode == "auto" {
+            if !modelManager.isDownloaded(.lid) { missing.append(.lid) }
+            let anyPack = OfflineModelID.languagePacks.contains { modelManager.isDownloaded($0) }
+            if !anyPack { missing.append(.zh) }
+        } else if let pack = OfflineModelID.pack(forLanguageCode: item.languageCode) {
+            if !modelManager.isDownloaded(pack) { missing.append(pack) }
+        }
+        if !modelManager.isDownloaded(.vad) { missing.append(.vad) }
+        return missing
+    }
+
     func enqueue(item: RecordingItem, modelManager: ModelDownloadManager) {
-        // 当前只接入中文模型 + VAD，英文等中文跑通再加。
-        let requiredModel: OfflineModelID = .zh
-        if !modelManager.isDownloaded(requiredModel) || !modelManager.isDownloaded(.vad) {
+        let missing = missingModels(for: item, modelManager: modelManager)
+        if let first = missing.first {
             self.activeTitle = item.title
-            self.missingModel = modelManager.isDownloaded(requiredModel) ? .vad : requiredModel
+            self.missingModel = first
             self.pendingItem = item
             self.progress = 0
             return
@@ -26,10 +39,15 @@ final class TranscriptionQueueManager: ObservableObject {
     func downloadMissingAndResume(modelManager: ModelDownloadManager) {
         guard let item = pendingItem else { return }
         Task {
-            // 中文模型和 VAD 缺一不可，一起下齐再转。
-            await modelManager.download(.zh)
-            await modelManager.download(.vad)
+            for model in missingModels(for: item, modelManager: modelManager) {
+                await modelManager.download(model)
+            }
             self.missingModel = nil
+            // 下完还缺（下载失败）就停在缺模型状态，不硬转。
+            if let first = missingModels(for: item, modelManager: modelManager).first {
+                self.missingModel = first
+                return
+            }
             self.startTranscription(item: item, modelManager: modelManager)
         }
     }
@@ -45,13 +63,17 @@ final class TranscriptionQueueManager: ObservableObject {
             }
             self.progress = 0.45
             do {
-                let segments = try await TinyASRBridge.shared.transcribe(
+                let result = try await TinyASRBridge.shared.transcribe(
                     audioURL: url,
                     languageCode: item.languageCode,
                     modelDirectory: modelManager.modelsDirectory
                 )
                 self.progress = 0.9
-                item.segments = segments
+                item.segments = result.segments
+                if let detected = result.detectedLanguage {
+                    item.languageCode = detected
+                }
+                // 原音频保留，边听边看；清理只走设置一键清理。
                 try? await Task.sleep(nanoseconds: 300_000_000)
             } catch {
                 item.segments = [TranscriptSegment(startTime: 0, endTime: item.duration, text: "转写失败：\(error.localizedDescription)")]

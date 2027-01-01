@@ -17,7 +17,8 @@ final class TinyASRBridge {
         var text: String
     }
 
-    func transcribe(audioURL: URL, languageCode: String, modelDirectory: URL) async throws -> [TranscriptSegment] {
+    /// 返回逐字稿和实际使用的语言代码（自动识别时是 TinyLID 定下的语种）。
+    func transcribe(audioURL: URL, languageCode: String, modelDirectory: URL) async throws -> (segments: [TranscriptSegment], detectedLanguage: String?) {
         let samples = try loadPCM16kMono(url: audioURL)
         guard !samples.isEmpty else {
             throw NSError(domain: "TinyASR", code: -2,
@@ -25,12 +26,35 @@ final class TinyASRBridge {
         }
 
         #if TINYASR_LINKED
-        let lang = Self.tinyASRLanguageCode(for: languageCode)
-        let modelPath = modelDirectory.appendingPathComponent(OfflineModelID.zh.localFileName).path
+        // 定语种：具体代码直接用对应语言包；auto 先用 TinyLID 在已下载语言里选。
+        var effectiveCode = Self.tinyASRLanguageCode(for: languageCode)
+        var detected: String? = nil
+        if languageCode == "auto" {
+            let downloadedPacks = OfflineModelID.languagePacks.filter {
+                FileManager.default.fileExists(atPath: modelDirectory.appendingPathComponent($0.localFileName).path)
+            }
+            guard !downloadedPacks.isEmpty else {
+                throw NSError(domain: "TinyASR", code: -3,
+                              userInfo: [NSLocalizedDescriptionKey: "还没有已下载的语言模型，请先在设置下载"])
+            }
+            let candidates = downloadedPacks.flatMap { $0.languages.map { $0.code } }
+            let lidSamples = Array(samples.prefix(16000 * 30))
+            let found = await Task.detached(priority: .userInitiated) {
+                Self.detectLanguage(samples: lidSamples, candidates: candidates, modelDirectory: modelDirectory)
+            }.value
+            effectiveCode = found ?? downloadedPacks[0].languages[0].code
+            detected = effectiveCode
+        }
+        guard let pack = OfflineModelID.pack(forLanguageCode: effectiveCode) else {
+            throw NSError(domain: "TinyASR", code: -3,
+                          userInfo: [NSLocalizedDescriptionKey: "语种 \(effectiveCode) 没有对应语言包"])
+        }
+        let lang = effectiveCode
+        let modelPath = modelDirectory.appendingPathComponent(pack.localFileName).path
         let vadPath = modelDirectory.appendingPathComponent(OfflineModelID.vad.localFileName).path
         for path in [modelPath, vadPath] where !FileManager.default.fileExists(atPath: path) {
             throw NSError(domain: "TinyASR", code: -3,
-                          userInfo: [NSLocalizedDescriptionKey: "模型文件缺失：\((path as NSString).lastPathComponent)，请先在设置里下载中文模型和 VAD"])
+                          userInfo: [NSLocalizedDescriptionKey: "模型文件缺失：\((path as NSString).lastPathComponent)，请先在设置里下载「\(pack.title)」和 VAD"])
         }
 
         // 原生调用会阻塞，放到后台线程，别卡主线程和界面。
@@ -39,32 +63,77 @@ final class TinyASRBridge {
         }.value
 
         if raw.isEmpty {
-            return [TranscriptSegment(startTime: 0,
+            return ([TranscriptSegment(startTime: 0,
                                       endTime: Double(samples.count) / 16000.0,
-                                      text: "（未识别到语音）")]
+                                      text: "（未识别到语音）")], detected)
         }
-        return raw.map { TranscriptSegment(startTime: $0.start, endTime: $0.end, text: $0.text) }
+        return (raw.map { TranscriptSegment(startTime: $0.start, endTime: $0.end, text: $0.text) }, detected)
         #else
         // 备用引擎：没链接 libtinyasr.a 时的占位，界面联调用。
         try await Task.sleep(nanoseconds: 1_200_000_000)
         let duration = max(Double(samples.count) / 16000.0, 10.0)
-        return [
+        return ([
             TranscriptSegment(startTime: 0, endTime: duration * 0.45, text: "（备用引擎）已完成 16kHz PCM 解码，真转写未链接。"),
-            TranscriptSegment(startTime: duration * 0.45, endTime: duration, text: "链接 libtinyasr.a 并下载中文模型后，这里输出 TinyASR 离线逐字稿。")
-        ]
+            TranscriptSegment(startTime: duration * 0.45, endTime: duration, text: "链接 libtinyasr.a 并下载语言模型后，这里输出 TinyASR 离线逐字稿。")
+        ], nil)
         #endif
     }
 
     /// App 内语言代码 → TinyASR 语言代码。一次识别只能一个，中文简体是 zh-Hans。
-    private static func tinyASRLanguageCode(for code: String) -> String {
+    static func tinyASRLanguageCode(for code: String) -> String {
         switch code.lowercased() {
         case "zh", "zh-hans", "zh-cn", "cmn":
             return "zh-Hans"
         case "zh-hant", "zh-tw", "zh-hk":
             return "zh-Hant"
+        case "ku":
+            return "ku-Kurmanji"
+        case "uz":
+            return "uz-Latn"
         default:
             return code
         }
+    }
+
+    /// TinyLID 语种识别：在候选语言里选最像的。模型/VAD 缺失或没人声返回 nil。
+    /// samples 为 16kHz 单声道 float；阻塞调用，放后台线程跑。
+    static func detectLanguage(samples: [Float], candidates: [String], modelDirectory: URL) -> String? {
+        #if TINYASR_LINKED
+        let lidPath = modelDirectory.appendingPathComponent(OfflineModelID.lid.localFileName)
+        let vadPath = modelDirectory.appendingPathComponent(OfflineModelID.vad.localFileName)
+        guard let lidData = try? Data(contentsOf: lidPath), !lidData.isEmpty,
+              let vadData = try? Data(contentsOf: vadPath), !vadData.isEmpty,
+              !samples.isEmpty else {
+            return nil
+        }
+        let lid: OpaquePointer? = lidData.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
+            return tinylid_load(base.assumingMemoryBound(to: UInt8.self), lidData.count)
+        }
+        guard let lid else { return nil }
+        defer { tinylid_free(lid) }
+        vadData.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                _ = tinylid_set_vad(lid, base.assumingMemoryBound(to: UInt8.self), vadData.count)
+            }
+        }
+        tinylid_set_threads(lid, UInt32(min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))))
+        var lang = [CChar](repeating: 0, count: 64)
+        var prob: Float = 0
+        let candidateString = candidates.isEmpty ? nil : candidates.joined(separator: ",")
+        let ok: Int32 = samples.withUnsafeBufferPointer { buffer in
+            guard let base = buffer.baseAddress else { return 0 }
+            if let candidateString {
+                return tinylid_detect(lid, base, buffer.count, candidateString, &lang, lang.count, &prob)
+            }
+            return tinylid_detect(lid, base, buffer.count, nil, &lang, lang.count, &prob)
+        }
+        guard ok == 1 else { return nil }
+        let code = String(cString: lang)
+        return code.isEmpty ? nil : tinyASRLanguageCode(for: code)
+        #else
+        return nil
+        #endif
     }
 
     #if TINYASR_LINKED
@@ -244,7 +313,7 @@ final class ModelDownloadManager: ObservableObject {
 
     func download(_ model: OfflineModelID) async {
         guard model.isAvailable, let url = model.downloadURL else {
-            lastError = "\(model.title) 尚未接入"
+            lastError = "\(model.title) 下载地址缺失"
             return
         }
         guard !isDownloaded(model), downloadingProgress[model] == nil else { return }

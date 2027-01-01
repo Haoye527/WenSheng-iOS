@@ -13,8 +13,13 @@ final class AudioRecorderService: ObservableObject {
     @Published var liveBookmarks: [TimeInterval] = []
     @Published var livePreviewText: String = "正在聆听，Silero-VAD 静音自动过滤中..."
 
+    /// 录音时把 16kHz 单声道 float 分块回调出去（实时转写预览用）。
+    /// 在音频 tap 线程调用，接收方自己切队列，别阻塞。
+    var onPCM16k: (([Float]) -> Void)?
+
     private var audioEngine: AVAudioEngine?
     private var audioFile: AVAudioFile?
+    private var pcmConverter: AVAudioConverter?
     private var timer: Timer?
     private var currentFileName: String?
 
@@ -40,6 +45,9 @@ final class AudioRecorderService: ObservableObject {
 
         self.audioFile = file
         self.currentFileName = fileName
+        if let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false) {
+            self.pcmConverter = AVAudioConverter(from: format, to: target)
+        }
         self.elapsedTime = 0
         self.waveformHistory = []
         self.liveBookmarks = []
@@ -49,8 +57,30 @@ final class AudioRecorderService: ObservableObject {
             let rms = Self.calculateRMS(buffer: buffer)
             let voiceActive = rms > 0.015
 
-            // Write audio frames when voice is detected (VAD gating) or always for continuous playback
+            // 原音频完整保留落盘（清理只走设置一键清理），不做 VAD 丢帧。
             try? self.audioFile?.write(from: buffer)
+
+            // 同一份音频转 16kHz 单声道喂实时转写。
+            if let handler = self.onPCM16k, let converter = self.pcmConverter {
+                let ratio = 16000.0 / buffer.format.sampleRate
+                let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
+                if let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) {
+                    var fed = false
+                    var convError: NSError?
+                    converter.convert(to: out, error: &convError) { _, status in
+                        if fed {
+                            status.pointee = .noDataNow
+                            return nil
+                        }
+                        fed = true
+                        status.pointee = .haveData
+                        return buffer
+                    }
+                    if out.frameLength > 0, let ptr = out.floatChannelData?[0] {
+                        handler(Array(UnsafeBufferPointer(start: ptr, count: Int(out.frameLength))))
+                    }
+                }
+            }
 
             Task { @MainActor in
                 self.currentLevel = min(max(rms * 8, 0.05), 1.0)
@@ -88,6 +118,8 @@ final class AudioRecorderService: ObservableObject {
         audioEngine?.stop()
         audioEngine = nil
         audioFile = nil
+        pcmConverter = nil
+        onPCM16k = nil
         isRecording = false
         isPaused = false
 

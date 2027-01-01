@@ -136,7 +136,7 @@ struct RecordingsListView: View {
                 title: title,
                 duration: imported.duration,
                 audioFileName: imported.fileName,
-                languageCode: "zh"
+                languageCode: "auto"
             )
             modelContext.insert(item)
             queueManager.enqueue(item: item, modelManager: modelManager)
@@ -172,7 +172,7 @@ struct RecordingRowCard: View {
             HStack(spacing: 8) {
                 Text(item.createdAt, style: .date)
                 Text("·")
-                Text(item.languageCode.uppercased())
+                Text(item.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: item.languageCode))
                 if !item.bookmarks.isEmpty {
                     Label("\(item.bookmarks.count) 处标记", systemImage: "bookmark.fill")
                         .foregroundStyle(.orange)

@@ -8,8 +8,9 @@ struct RecordingSessionView: View {
     @EnvironmentObject private var modelManager: ModelDownloadManager
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
 
-    @State private var selectedLang = "zh"
+    @State private var selectedLang = "auto"
     @State private var errorMessage: String?
+    @StateObject private var live = LiveTranscriptionService()
 
     var body: some View {
         NavigationStack {
@@ -40,28 +41,53 @@ struct RecordingSessionView: View {
                 .frame(height: 80)
                 .padding(.horizontal)
 
-                // Live preview card
+                // 实时转写预览：边录边出字
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("端侧实时预览")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Picker("语种", selection: $selectedLang) {
-                            Text("中文").tag("zh")
-                            Text("English").tag("en")
+                        Menu {
+                            Button {
+                                selectedLang = "auto"
+                            } label: {
+                                Label("自动识别（TinyLID）", systemImage: selectedLang == "auto" ? "checkmark" : "waveform")
+                            }
+                            Divider()
+                            ForEach(OfflineModelID.allLanguages) { lang in
+                                Button {
+                                    selectedLang = lang.code
+                                } label: {
+                                    Label("\(lang.name)（\(lang.code)）",
+                                          systemImage: selectedLang == lang.code ? "checkmark" : "character.bubble")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(selectedLang == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: selectedLang))
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                            }
+                            .font(.subheadline)
                         }
-                        .pickerStyle(.segmented)
-                        .frame(width: 130)
                     }
-                    Text(recorder.livePreviewText)
-                        .font(.body)
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ScrollView {
+                        Text(live.displayText.isEmpty ? "正在聆听…" : live.displayText)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 110)
                 }
                 .padding()
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal)
+                .onChange(of: selectedLang) { _, newLang in
+                    if recorder.isRecording {
+                        live.start(languageCode: newLang, modelManager: modelManager)
+                    }
+                }
 
                 if !recorder.liveBookmarks.isEmpty {
                     Text("已标记 \(recorder.liveBookmarks.count) 处重点时间点")
@@ -112,11 +138,17 @@ struct RecordingSessionView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") {
                         _ = recorder.stopRecording()
+                        live.finish()
                         dismiss()
                     }
                 }
             }
             .onAppear {
+                live.start(languageCode: selectedLang, modelManager: modelManager)
+                let liveService = live
+                recorder.onPCM16k = { [weak liveService] samples in
+                    liveService?.feed(samples)
+                }
                 do {
                     try recorder.startRecording()
                 } catch {
@@ -133,16 +165,18 @@ struct RecordingSessionView: View {
 
     private func finishRecording() {
         guard let result = recorder.stopRecording() else {
+            live.finish()
             dismiss()
             return
         }
+        live.finish()
         let formatter = DateFormatter()
         formatter.dateFormat = "MM月dd日 HH:mm 录音"
         let item = RecordingItem(
             title: formatter.string(from: Date()),
             duration: result.duration,
             audioFileName: result.fileName,
-            languageCode: selectedLang
+            languageCode: selectedLang == "auto" ? (live.detectedLanguage ?? "auto") : selectedLang
         )
         item.waveformSamples = result.waveform
         item.bookmarks = result.bookmarks.map { BookmarkMarker(timestamp: $0) }

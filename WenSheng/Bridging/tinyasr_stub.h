@@ -46,6 +46,38 @@ float tinyasr_file_progress(const tinyasr_file *f);
 float tinyasr_file_position(const tinyasr_file *f);
 void tinyasr_file_free(tinyasr_file *f);
 
+
+/* ---- 流式识别（录音实时出字）----
+ * session_new 的 clock 是返回秒数的函数指针，传 NULL 用库内默认时钟；
+ * beam 传 0 用默认（4），low_cpu 非 0 为低功耗模式。
+ * push/finish 返回 JSON 事件数组字符串（归对象所有，下一次调用前有效）：
+ *   [{"type":"commit","words":[{"text","start","end","join"},...]},
+ *    {"type":"partial","open":[...],"tail":[...]},
+ *    {"type":"eou","at":秒,"p":概率}]
+ * commit 的 words 是定稿追加；partial 的 open+tail 替换上一版未定稿。 */
+typedef double (*tinyasr_clock_fn)(void);
+
+tinyasr_session *tinyasr_session_new(const tinyasr_models *m, const char *lang,
+                                     tinyasr_clock_fn clock, uint32_t beam, int low_cpu,
+                                     char *err, size_t err_len);
+const char *tinyasr_session_push(tinyasr_session *s, const float *pcm, size_t n);
+const char *tinyasr_session_finish(tinyasr_session *s);
+void tinyasr_session_free(tinyasr_session *s);
+
+/* ---- TinyLID 自动语种识别（include/tinylid.h）----
+ * 模型文件 models/tinylid.bin.gz 解压后的 tinylid.bin，整文件字节传入。
+ * set_vad 传入 silero_vad.onnx 字节，只听人声段。
+ * detect: pcm 为 16kHz 单声道 float；candidates 为逗号分隔候选语言代码
+ * （传 NULL 在全部 78 种里选）；成功返回 1，lang 写识别代码，prob 写概率。 */
+typedef struct TinylidModel TinylidModel;
+
+TinylidModel *tinylid_load(const uint8_t *data, size_t len);
+int32_t tinylid_set_vad(TinylidModel *lid, const uint8_t *vad_data, size_t vad_len);
+void tinylid_set_threads(TinylidModel *lid, uint32_t threads);
+int32_t tinylid_detect(TinylidModel *lid, const float *pcm, size_t n,
+                   const char *candidates, char *lang, size_t lang_len, float *prob);
+void tinylid_free(TinylidModel *lid);
+
 #ifdef __cplusplus
 }
 #endif

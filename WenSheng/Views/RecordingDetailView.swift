@@ -11,46 +11,29 @@ struct RecordingDetailView: View {
     @State private var aiError: String?
     @State private var editingSegment: TranscriptSegment?
     @State private var editBuffer = ""
+    @StateObject private var player = AudioPlayerService()
+
+    private var sortedSegments: [TranscriptSegment] {
+        recording.segments.sorted { $0.startTime < $1.startTime }
+    }
+
+    /// 播放进度落在哪一句：最后一句 startTime <= 当前时间。
+    private var currentSegmentID: UUID? {
+        guard player.hasAudio else { return nil }
+        return sortedSegments.last(where: { $0.startTime <= player.currentTime })?.id
+    }
+
+    private var audioExists: Bool {
+        guard let url = recording.audioFileURL else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
 
     var body: some View {
+        ScrollViewReader { scrollProxy in
         ScrollView {
             VStack(spacing: 16) {
-                // v2.0 VAD Waveform Scrubber with bookmark dots
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(recording.isAudioCleaned ? "原音频已清理（仅保留文字）" : "VAD 声波缩略轴")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(formatTime(recording.duration))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            HStack(spacing: 2) {
-                                let bars = recording.waveformSamples.isEmpty ? Array(repeating: Float(0.35), count: 40) : Array(recording.waveformSamples.prefix(40))
-                                ForEach(Array(bars.enumerated()), id: \.offset) { _, level in
-                                    Capsule()
-                                        .fill(Color.accentColor.opacity(0.6))
-                                        .frame(maxWidth: .infinity)
-                                        .frame(height: max(6, CGFloat(level) * 36))
-                                }
-                            }
-                            ForEach(recording.bookmarks) { mark in
-                                let ratio = recording.duration > 0 ? min(max(mark.timestamp / recording.duration, 0), 1) : 0
-                                Circle()
-                                    .fill(.yellow)
-                                    .frame(width: 8, height: 8)
-                                    .offset(x: geo.size.width * ratio)
-                            }
-                        }
-                    }
-                    .frame(height: 40)
-                }
-                .padding()
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                // 播放器：边听原音频边看逐字稿（原音频保留，清理只走设置一键清理）
+                playerBar
 
                 if recording.transcriptEdited {
                     HStack {
@@ -82,6 +65,13 @@ struct RecordingDetailView: View {
             }
             .padding()
         }
+        .onChange(of: currentSegmentID) { _, newID in
+            guard player.isPlaying, let newID else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                scrollProxy.scrollTo(newID, anchor: .center)
+            }
+        }
+        }
         .background(Color(.systemGroupedBackground))
         .navigationTitle(recording.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -94,6 +84,16 @@ struct RecordingDetailView: View {
                         .foregroundStyle(recording.isStarred ? .yellow : .secondary)
                 }
             }
+        }
+        .onAppear {
+            // 文件还在就以文件为准，修正旧版误标的「已清理」。
+            if audioExists, recording.isAudioCleaned {
+                recording.isAudioCleaned = false
+            }
+            player.load(url: audioExists ? recording.audioFileURL : nil)
+        }
+        .onDisappear {
+            player.stop()
         }
         .alert("编辑逐字稿", isPresented: .constant(editingSegment != nil)) {
             TextField("修正文字", text: $editBuffer)
@@ -162,17 +162,91 @@ struct RecordingDetailView: View {
         }
     }
 
-    private var transcriptSection: some View {
+    private var playerBar: some View {
         VStack(spacing: 10) {
-            ForEach(recording.segments.sorted { $0.startTime < $1.startTime }) { seg in
-                HStack(alignment: .top, spacing: 10) {
-                    Text(formatTime(seg.startTime))
+            if audioExists {
+                HStack(spacing: 14) {
+                    Button {
+                        player.toggle()
+                    } label: {
+                        Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 44))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    VStack(spacing: 4) {
+                        Slider(
+                            value: Binding(
+                                get: { min(player.currentTime, max(player.duration, 0.01)) },
+                                set: { player.seek(to: $0) }
+                            ),
+                            in: 0...max(player.duration, 0.01)
+                        )
+                        HStack {
+                            Text(formatTime(player.currentTime))
+                            Spacer()
+                            Text(formatTime(player.duration > 0 ? player.duration : recording.duration))
+                        }
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.blue)
-                        .frame(width: 44, alignment: .leading)
-                    Text(seg.text)
-                        .font(.body)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                if let loadError = player.loadError {
+                    Text(loadError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: "waveform.slash")
+                        .foregroundStyle(.secondary)
+                    Text(recording.isAudioCleaned ? "原音频已清理（仅保留文字）" : "原音频文件不在了（仅保留文字）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(formatTime(recording.duration))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding()
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    /// 左边竖向波形时间线（从上往下）+ 右边文字；当前播放句高亮，点句跳播。
+    private var transcriptSection: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(sortedSegments.enumerated()), id: \.element.id) { index, seg in
+                let isCurrent = seg.id == currentSegmentID
+                HStack(alignment: .top, spacing: 10) {
+                    // 左侧竖向波形条 + 时间线
+                    VStack(spacing: 0) {
+                        Capsule()
+                            .fill(isCurrent ? Color.accentColor : Color.accentColor.opacity(0.45))
+                            .frame(width: waveformBarWidth(for: seg), height: 5)
+                            .frame(width: 32, alignment: .leading)
+                            .padding(.top, 6)
+                        if index < sortedSegments.count - 1 {
+                            Rectangle()
+                                .fill(Color.secondary.opacity(0.25))
+                                .frame(width: 2)
+                                .frame(maxHeight: .infinity)
+                                .padding(.leading, 2)
+                                .frame(width: 32, alignment: .leading)
+                        }
+                    }
+                    .frame(width: 32)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(formatTime(seg.startTime))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(isCurrent ? Color.accentColor : .blue)
+                        Text(seg.text)
+                            .font(.body)
+                            .fontWeight(isCurrent ? .semibold : .regular)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
                     Button {
                         editBuffer = seg.text
                         editingSegment = seg
@@ -183,9 +257,29 @@ struct RecordingDetailView: View {
                     }
                 }
                 .padding(12)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                .background(
+                    isCurrent ? Color.accentColor.opacity(0.14) : Color(.secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 12)
+                )
+                .padding(.bottom, 10)
+                .id(seg.id)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if audioExists {
+                        player.play(from: seg.startTime)
+                    }
+                }
             }
         }
+    }
+
+    /// 该句中点位置的波形强度 → 左侧横条长度（竖向排列的波形）。
+    private func waveformBarWidth(for seg: TranscriptSegment) -> CGFloat {
+        let samples = recording.waveformSamples
+        guard !samples.isEmpty, recording.duration > 0 else { return 14 }
+        let mid = (seg.startTime + seg.endTime) / 2
+        let idx = min(samples.count - 1, max(0, Int(mid / recording.duration * Double(samples.count))))
+        return 6 + CGFloat(min(max(samples[idx], 0), 1)) * 26
     }
 
     private var todoSection: some View {

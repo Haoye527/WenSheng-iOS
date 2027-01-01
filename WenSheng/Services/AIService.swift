@@ -73,32 +73,92 @@ final class AIService: ObservableObject {
     }
 
     private func callOpenAICompatible(baseURL: String, apiKey: String, model: String, system: String, user: String) async throws -> String {
-        let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard let url = URL(string: "\(trimmed)/chat/completions") else {
-            throw URLError(.badURL)
+        let url = try Self.chatCompletionsURL(from: baseURL)
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw NSError(domain: "AIService", code: 401, userInfo: [NSLocalizedDescriptionKey: "API Key 为空，请在设置里填好 Key 再测试"])
         }
-        var req = URLRequest(url: url)
+        guard !trimmedModel.isEmpty else {
+            throw NSError(domain: "AIService", code: 400, userInfo: [NSLocalizedDescriptionKey: "模型名称为空，请填模型名（如 deepseek-chat）"])
+        }
+        var req = URLRequest(url: url, timeoutInterval: 60)
         req.httpMethod = "POST"
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
 
         let payload: [String: Any] = [
-            "model": model,
+            "model": trimmedModel,
             "messages": [
                 ["role": "system", "content": system],
                 ["role": "user", "content": user]
-            ]
+            ],
+            "stream": false
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, _) = try await URLSession.shared.data(for: req)
-        if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let choices = json["choices"] as? [[String: Any]],
-           let msg = choices.first?["message"] as? [String: Any],
-           let content = msg["content"] as? String {
-            return content
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+
+        if let choices = json?["choices"] as? [[String: Any]],
+           let msg = choices.first?["message"] as? [String: Any] {
+            if let content = msg["content"] as? String, !content.isEmpty {
+                return content
+            }
+            // 有些兼容接口把 content 返回成 parts 数组。
+            if let parts = msg["content"] as? [[String: Any]] {
+                let text = parts.compactMap { $0["text"] as? String }.joined()
+                if !text.isEmpty { return text }
+            }
+            if let reasoning = msg["reasoning_content"] as? String, !reasoning.isEmpty {
+                return reasoning
+            }
         }
-        throw NSError(domain: "AIService", code: -2, userInfo: [NSLocalizedDescriptionKey: "接口返回格式异常"])
+        throw Self.httpError(status: status, data: data, json: json)
+    }
+
+    /// Base URL 归一化：去空格/尾斜杠；填了完整 /chat/completions 就不重复拼；
+    /// 没写 https:// 自动补。DeepSeek 填 https://api.deepseek.com/v1 即可。
+    static func chatCompletionsURL(from baseURL: String) throws -> URL {
+        var base = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        guard !base.isEmpty else {
+            throw NSError(domain: "AIService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Base URL 为空，请填接口地址（如 https://api.deepseek.com/v1）"])
+        }
+        if !base.lowercased().hasPrefix("http://"), !base.lowercased().hasPrefix("https://") {
+            base = "https://" + base
+        }
+        let full = base.lowercased().hasSuffix("/chat/completions") ? base : base + "/chat/completions"
+        guard let url = URL(string: full), url.host != nil else {
+            throw NSError(domain: "AIService", code: 400, userInfo: [NSLocalizedDescriptionKey: "Base URL 格式不对：\(baseURL)"])
+        }
+        return url
+    }
+
+    /// 把真实失败原因带出来：状态码 + 接口 error.message，没有就带返回片段。
+    static func httpError(status: Int, data: Data, json: [String: Any]?) -> NSError {
+        var detail = ""
+        if let err = json?["error"] as? [String: Any], let msg = err["message"] as? String {
+            detail = msg
+        } else if let msg = json?["message"] as? String {
+            detail = msg
+        } else {
+            detail = String(data: data.prefix(300), encoding: .utf8) ?? ""
+        }
+        let hint: String
+        switch status {
+        case 401, 403: hint = "（多半是 API Key 不对或没填）"
+        case 404: hint = "（多半是 Base URL 或模型名不对）"
+        case 402: hint = "（多半是账户余额不足）"
+        case 429: hint = "（请求太频繁或额度受限）"
+        default: hint = ""
+        }
+        let text = status > 0
+            ? "接口返回 HTTP \(status)\(hint)：\(detail.isEmpty ? "无返回内容" : detail)"
+            : "接口返回无法解析：\(detail.isEmpty ? "无返回内容" : detail)"
+        return NSError(domain: "AIService", code: status, userInfo: [NSLocalizedDescriptionKey: text])
     }
 
     private func callGeminiNative(apiKey: String, model: String, system: String, user: String) async throws -> String {
@@ -115,7 +175,8 @@ final class AIService: ObservableObject {
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, _) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await URLSession.shared.data(for: req)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
            let candidates = json["candidates"] as? [[String: Any]],
            let content = candidates.first?["content"] as? [String: Any],
@@ -123,6 +184,6 @@ final class AIService: ObservableObject {
            let text = parts.first?["text"] as? String {
             return text
         }
-        throw NSError(domain: "AIService", code: -3, userInfo: [NSLocalizedDescriptionKey: "Gemini 接口返回格式异常"])
+        throw Self.httpError(status: status, data: data, json: try? JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 }

@@ -28,58 +28,140 @@ enum AnalysisTemplate: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-enum OfflineModelID: String, CaseIterable, Identifiable {
-    case zh = "tinyasr-zh-int4"
-    case en = "tinyasr-en-int4"
-    case vad = "silero-vad"
-    case lid = "tinylid"
+/// 一个可下载的离线模型：38 个 TinyASR 语言包 + VAD + TinyLID。
+/// 文件名/大小/语言代码按官方 models.json 与 models/ 目录核实（2027-01-01）。
+struct OfflineModelID: Hashable, Identifiable {
+    struct Language: Hashable, Identifiable {
+        let code: String
+        let name: String
+        var id: String { code }
+    }
+
+    let rawValue: String
+    let title: String
+    let sizeMB: Double
+    let languages: [Language]
 
     var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .zh: return "简体中文 (TinyASR INT4)"
-        case .en: return "English (未接入)"
-        case .vad: return "Silero-VAD 人声检测"
-        case .lid: return "TinyLID 自动语种识别 (未接入)"
-        }
-    }
-
-    var sizeMB: Double {
-        switch self {
-        case .zh: return 35.5
-        case .en: return 34.8
-        case .vad: return 2.1
-        case .lid: return 4.0
-        }
-    }
-
-    /// 是否已接入真下载。当前只做中文 + VAD；英文是 en-ru-uk 合包，等中文跑通再加。
-    var isAvailable: Bool {
-        self == .zh || self == .vad
-    }
-
-    /// 官方模型地址（Hugging Face TelegramMessenger/TinyASR 的 models.json，version 10）。
-    /// 下载的是 .gz，落盘前要解压。
-    var downloadURL: URL? {
-        switch self {
-        case .zh:
-            return URL(string: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/zh.tzf.gz")
-        case .vad:
-            return URL(string: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz")
-        case .en, .lid:
-            return nil
-        }
-    }
+    var isLanguagePack: Bool { !languages.isEmpty }
+    var isAvailable: Bool { true }
 
     /// 解压后在 TinyASRModels 目录里的文件名，桥接层按这个名字加载。
     var localFileName: String {
-        switch self {
-        case .zh: return "zh.tzf"
-        case .en: return "en-ru-uk.tzf"
-        case .vad: return "silero_vad.onnx"
-        case .lid: return "tinylid.bin"
+        switch rawValue {
+        case "silero-vad": return "silero_vad.onnx"
+        case "tinylid": return "tinylid.bin"
+        default: return "\(rawValue).tzf"
         }
+    }
+
+    /// 官方模型地址（Hugging Face TelegramMessenger/TinyASR models/）。
+    /// 下载的是 .gz，落盘前要解压。
+    var downloadURL: URL? {
+        let file: String
+        switch rawValue {
+        case "silero-vad": file = "silero_vad.onnx.gz"
+        case "tinylid": file = "tinylid.bin.gz"
+        default: file = "\(rawValue).tzf.gz"
+        }
+        return URL(string: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/\(file)")
+    }
+
+    static let vad = OfflineModelID(rawValue: "silero-vad", title: "Silero-VAD 人声检测", sizeMB: 1.9, languages: [])
+    static let lid = OfflineModelID(rawValue: "tinylid", title: "TinyLID 自动语种识别", sizeMB: 3.7, languages: [])
+
+    /// 全部 38 个语言包，常用排前面，其余按官方清单。
+    static let languagePacks: [OfflineModelID] = [
+        OfflineModelID(rawValue: "zh", title: "中文", sizeMB: 35.5, languages: [Language(code: "zh-Hans", name: "简体中文"), Language(code: "zh-Hant", name: "繁体中文")]),
+        OfflineModelID(rawValue: "en-ru-uk", title: "英语 / 俄语 / 乌克兰语", sizeMB: 31.9, languages: [Language(code: "en", name: "英语"), Language(code: "ru", name: "俄语"), Language(code: "uk", name: "乌克兰语")]),
+        OfflineModelID(rawValue: "yue", title: "粤语", sizeMB: 37.9, languages: [Language(code: "yue", name: "粤语")]),
+        OfflineModelID(rawValue: "ja", title: "日语", sizeMB: 37.0, languages: [Language(code: "ja", name: "日语"), Language(code: "ja-Hira", name: "日语（平假名）"), Language(code: "ja-Kana", name: "日语（片假名）")]),
+        OfflineModelID(rawValue: "ko", title: "韩语", sizeMB: 36.0, languages: [Language(code: "ko", name: "韩语")]),
+        OfflineModelID(rawValue: "fr-de", title: "法语 / 德语", sizeMB: 30.8, languages: [Language(code: "fr", name: "法语"), Language(code: "de", name: "德语")]),
+        OfflineModelID(rawValue: "en-es-it-pt", title: "西班牙语 / 意大利语 / 葡萄牙语", sizeMB: 30.7, languages: [Language(code: "es", name: "西班牙语"), Language(code: "it", name: "意大利语"), Language(code: "pt", name: "葡萄牙语")]),
+        OfflineModelID(rawValue: "ar", title: "阿拉伯语", sizeMB: 29.8, languages: [Language(code: "ar", name: "阿拉伯语"), Language(code: "ar-EG", name: "阿拉伯语（埃及）"), Language(code: "ar-Levantine", name: "阿拉伯语（黎凡特）"), Language(code: "ar-Gulf", name: "阿拉伯语（海湾）"), Language(code: "ar-IQ", name: "阿拉伯语（伊拉克）"), Language(code: "ar-MA", name: "阿拉伯语（摩洛哥）"), Language(code: "ar-DZ", name: "阿拉伯语（阿尔及利亚）"), Language(code: "ar-TN", name: "阿拉伯语（突尼斯）"), Language(code: "ar-LY", name: "阿拉伯语（利比亚）"), Language(code: "ar-SD", name: "阿拉伯语（苏丹）"), Language(code: "ar-YE", name: "阿拉伯语（也门）"), Language(code: "ar-MR", name: "阿拉伯语（毛里塔尼亚）")]),
+        OfflineModelID(rawValue: "hi-mr-ur", title: "印地语 / 马拉地语 / 乌尔都语", sizeMB: 30.4, languages: [Language(code: "hi", name: "印地语"), Language(code: "mr", name: "马拉地语"), Language(code: "ur", name: "乌尔都语")]),
+        OfflineModelID(rawValue: "id-ms", title: "印度尼西亚语 / 马来语", sizeMB: 29.9, languages: [Language(code: "id", name: "印度尼西亚语"), Language(code: "ms", name: "马来语")]),
+        OfflineModelID(rawValue: "vi", title: "越南语", sizeMB: 35.1, languages: [Language(code: "vi", name: "越南语")]),
+        OfflineModelID(rawValue: "th-lo", title: "泰语 / 老挝语", sizeMB: 35.1, languages: [Language(code: "th", name: "泰语"), Language(code: "lo", name: "老挝语")]),
+        OfflineModelID(rawValue: "am", title: "阿姆哈拉语", sizeMB: 35.0, languages: [Language(code: "am", name: "阿姆哈拉语")]),
+        OfflineModelID(rawValue: "be", title: "白俄罗斯语", sizeMB: 35.1, languages: [Language(code: "be", name: "白俄罗斯语")]),
+        OfflineModelID(rawValue: "bg-sr-hr-bs-sl-mk", title: "保加利亚语 / 塞尔维亚语等", sizeMB: 35.1, languages: [Language(code: "bg", name: "保加利亚语"), Language(code: "sr", name: "塞尔维亚语"), Language(code: "sr-Latn", name: "塞尔维亚语（拉丁）"), Language(code: "hr", name: "克罗地亚语"), Language(code: "bs", name: "波斯尼亚语"), Language(code: "sl", name: "斯洛文尼亚语"), Language(code: "mk", name: "马其顿语")]),
+        OfflineModelID(rawValue: "bn", title: "孟加拉语", sizeMB: 34.2, languages: [Language(code: "bn", name: "孟加拉语")]),
+        OfflineModelID(rawValue: "el", title: "希腊语", sizeMB: 34.2, languages: [Language(code: "el", name: "希腊语")]),
+        OfflineModelID(rawValue: "en-fa", title: "波斯语（轻量包）", sizeMB: 28.7, languages: [Language(code: "fa", name: "波斯语")]),
+        OfflineModelID(rawValue: "en-km", title: "高棉语", sizeMB: 28.7, languages: [Language(code: "km", name: "高棉语")]),
+        OfflineModelID(rawValue: "fa", title: "波斯语", sizeMB: 34.2, languages: [Language(code: "fa", name: "波斯语")]),
+        OfflineModelID(rawValue: "gu-bn-pa-si-or-as", title: "古吉拉特语 / 旁遮普语等", sizeMB: 36.5, languages: [Language(code: "gu", name: "古吉拉特语"), Language(code: "pa", name: "旁遮普语"), Language(code: "si", name: "僧伽罗语"), Language(code: "or", name: "奥里亚语"), Language(code: "as", name: "阿萨姆语")]),
+        OfflineModelID(rawValue: "he", title: "希伯来语", sizeMB: 36.1, languages: [Language(code: "he", name: "希伯来语")]),
+        OfflineModelID(rawValue: "hu-fi-et", title: "匈牙利语 / 芬兰语 / 爱沙尼亚语", sizeMB: 36.0, languages: [Language(code: "hu", name: "匈牙利语"), Language(code: "fi", name: "芬兰语"), Language(code: "et", name: "爱沙尼亚语")]),
+        OfflineModelID(rawValue: "ka-hy", title: "格鲁吉亚语 / 亚美尼亚语", sizeMB: 35.1, languages: [Language(code: "ka", name: "格鲁吉亚语"), Language(code: "hy", name: "亚美尼亚语")]),
+        OfflineModelID(rawValue: "kk-ky", title: "哈萨克语 / 吉尔吉斯语", sizeMB: 36.0, languages: [Language(code: "kk", name: "哈萨克语"), Language(code: "ky", name: "吉尔吉斯语")]),
+        OfflineModelID(rawValue: "ku", title: "库尔德语", sizeMB: 35.1, languages: [Language(code: "ku-Kurmanji", name: "库尔德语（库尔曼吉）"), Language(code: "ku-Sorani", name: "库尔德语（索拉尼）")]),
+        OfflineModelID(rawValue: "lt-lv", title: "立陶宛语 / 拉脱维亚语", sizeMB: 35.1, languages: [Language(code: "lt", name: "立陶宛语"), Language(code: "lv", name: "拉脱维亚语")]),
+        OfflineModelID(rawValue: "mn", title: "蒙古语", sizeMB: 35.0, languages: [Language(code: "mn", name: "蒙古语")]),
+        OfflineModelID(rawValue: "my", title: "缅甸语", sizeMB: 34.2, languages: [Language(code: "my", name: "缅甸语")]),
+        OfflineModelID(rawValue: "nl-sv-no-da-is-af", title: "荷兰语 / 瑞典语 / 挪威语等", sizeMB: 36.5, languages: [Language(code: "nl", name: "荷兰语"), Language(code: "sv", name: "瑞典语"), Language(code: "no-Bokmål", name: "挪威语（书面）"), Language(code: "no-Nynorsk", name: "挪威语（新挪威）"), Language(code: "da", name: "丹麦语"), Language(code: "is", name: "冰岛语"), Language(code: "af", name: "南非荷兰语")]),
+        OfflineModelID(rawValue: "pl-cs-sk", title: "波兰语 / 捷克语 / 斯洛伐克语", sizeMB: 30.3, languages: [Language(code: "pl", name: "波兰语"), Language(code: "cs", name: "捷克语"), Language(code: "sk", name: "斯洛伐克语")]),
+        OfflineModelID(rawValue: "ro-sq", title: "罗马尼亚语 / 阿尔巴尼亚语", sizeMB: 35.1, languages: [Language(code: "ro", name: "罗马尼亚语"), Language(code: "sq", name: "阿尔巴尼亚语")]),
+        OfflineModelID(rawValue: "ta-te-kn-ml", title: "泰米尔语 / 泰卢固语等", sizeMB: 37.0, languages: [Language(code: "ta", name: "泰米尔语"), Language(code: "te", name: "泰卢固语"), Language(code: "kn", name: "卡纳达语"), Language(code: "ml", name: "马拉雅拉姆语")]),
+        OfflineModelID(rawValue: "tg", title: "塔吉克语", sizeMB: 35.0, languages: [Language(code: "tg", name: "塔吉克语")]),
+        OfflineModelID(rawValue: "tk", title: "土库曼语", sizeMB: 35.1, languages: [Language(code: "tk", name: "土库曼语")]),
+        OfflineModelID(rawValue: "tr-az", title: "土耳其语 / 阿塞拜疆语", sizeMB: 29.9, languages: [Language(code: "tr", name: "土耳其语"), Language(code: "az", name: "阿塞拜疆语")]),
+        OfflineModelID(rawValue: "tt-ba", title: "鞑靼语 / 巴什基尔语", sizeMB: 36.0, languages: [Language(code: "tt", name: "鞑靼语"), Language(code: "ba", name: "巴什基尔语")]),
+        OfflineModelID(rawValue: "uz", title: "乌兹别克语", sizeMB: 32.6, languages: [Language(code: "uz-Latn", name: "乌兹别克语（拉丁）"), Language(code: "uz-Cyrl", name: "乌兹别克语（西里尔）"), Language(code: "uz-Latin-Russian", name: "乌兹别克语（拉丁-俄）")]),
+    ]
+
+    static var zh: OfflineModelID { languagePacks[0] }
+    static var en: OfflineModelID { pack(forLanguageCode: "en") ?? languagePacks[1] }
+    static var allCases: [OfflineModelID] { languagePacks + [vad, lid] }
+
+    /// 语言代码 → 推荐语言包（按官方 models.json 的推荐映射：
+    /// en 用 en-ru-uk，fa 用 fa，bn 用 bn，km 用 en-km）。
+    static func pack(forLanguageCode code: String) -> OfflineModelID? {
+        let normalized = code.replacingOccurrences(of: "_", with: "-")
+        switch normalized.lowercased() {
+        case "zh", "zh-hans", "zh-hant", "zh-cn", "zh-tw", "zh-hk", "cmn":
+            return zh
+        case "en":
+            return languagePacks.first { $0.rawValue == "en-ru-uk" }
+        case "fa":
+            return languagePacks.first { $0.rawValue == "fa" }
+        case "bn":
+            return languagePacks.first { $0.rawValue == "bn" }
+        case "ku":
+            return languagePacks.first { $0.rawValue == "ku" }
+        case "uz":
+            return languagePacks.first { $0.rawValue == "uz" }
+        case "hi":
+            return languagePacks.first { $0.rawValue == "hi-mr-ur" }
+        default:
+            return languagePacks.first { pack in
+                pack.languages.contains { $0.code.lowercased() == normalized.lowercased() }
+            }
+        }
+    }
+
+    static func languageName(forCode code: String) -> String {
+        for pack in languagePacks {
+            if let lang = pack.languages.first(where: { $0.code.lowercased() == code.lowercased() }) {
+                return lang.name
+            }
+        }
+        return code
+    }
+
+    /// 全部可选语言（去重，中文/英语在前），录音页选语种用。
+    static var allLanguages: [Language] {
+        var seen = Set<String>()
+        var result: [Language] = []
+        for pack in languagePacks {
+            for lang in pack.languages where !seen.contains(lang.code) {
+                seen.insert(lang.code)
+                result.append(lang)
+            }
+        }
+        return result
     }
 }
 
