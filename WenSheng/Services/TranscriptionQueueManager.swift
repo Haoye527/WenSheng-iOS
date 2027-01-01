@@ -11,10 +11,11 @@ final class TranscriptionQueueManager: ObservableObject {
     var isBusy: Bool { activeTitle != nil }
 
     func enqueue(item: RecordingItem, modelManager: ModelDownloadManager) {
-        let requiredModel: OfflineModelID = item.languageCode == "en" ? .en : .zh
-        if !modelManager.isDownloaded(requiredModel) {
+        // 当前只接入中文模型 + VAD，英文等中文跑通再加。
+        let requiredModel: OfflineModelID = .zh
+        if !modelManager.isDownloaded(requiredModel) || !modelManager.isDownloaded(.vad) {
             self.activeTitle = item.title
-            self.missingModel = requiredModel
+            self.missingModel = modelManager.isDownloaded(requiredModel) ? .vad : requiredModel
             self.pendingItem = item
             self.progress = 0
             return
@@ -23,9 +24,11 @@ final class TranscriptionQueueManager: ObservableObject {
     }
 
     func downloadMissingAndResume(modelManager: ModelDownloadManager) {
-        guard let model = missingModel, let item = pendingItem else { return }
+        guard let item = pendingItem else { return }
         Task {
-            await modelManager.download(model)
+            // 中文模型和 VAD 缺一不可，一起下齐再转。
+            await modelManager.download(.zh)
+            await modelManager.download(.vad)
             self.missingModel = nil
             self.startTranscription(item: item, modelManager: modelManager)
         }

@@ -39,9 +39,9 @@ enum OfflineModelID: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .zh: return "简体中文 (TinyASR INT4)"
-        case .en: return "English (TinyASR INT4)"
+        case .en: return "English (未接入)"
         case .vad: return "Silero-VAD 人声检测"
-        case .lid: return "TinyLID 自动语种识别"
+        case .lid: return "TinyLID 自动语种识别 (未接入)"
         }
     }
 
@@ -54,9 +54,32 @@ enum OfflineModelID: String, CaseIterable, Identifiable {
         }
     }
 
-    var downloadURL: URL {
-        // Points to official TinyASR HuggingFace model repository
-        URL(string: "https://huggingface.co/dkaraush/tinyasr/resolve/main/\(rawValue).bin")!
+    /// 是否已接入真下载。当前只做中文 + VAD；英文是 en-ru-uk 合包，等中文跑通再加。
+    var isAvailable: Bool {
+        self == .zh || self == .vad
+    }
+
+    /// 官方模型地址（Hugging Face TelegramMessenger/TinyASR 的 models.json，version 10）。
+    /// 下载的是 .gz，落盘前要解压。
+    var downloadURL: URL? {
+        switch self {
+        case .zh:
+            return URL(string: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/zh.tzf.gz")
+        case .vad:
+            return URL(string: "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/silero_vad.onnx.gz")
+        case .en, .lid:
+            return nil
+        }
+    }
+
+    /// 解压后在 TinyASRModels 目录里的文件名，桥接层按这个名字加载。
+    var localFileName: String {
+        switch self {
+        case .zh: return "zh.tzf"
+        case .en: return "en-ru-uk.tzf"
+        case .vad: return "silero_vad.onnx"
+        case .lid: return "tinylid.bin"
+        }
     }
 }
 

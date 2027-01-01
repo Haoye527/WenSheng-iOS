@@ -25,6 +25,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.wensheng.app
         PRODUCT_NAME: 闻声
         INFOPLIST_FILE: WenSheng/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_OBJC_BRIDGING_HEADER: WenSheng/Bridging/WenSheng-Bridging-Header.h
         LIBRARY_SEARCH_PATHS:
           - "$(inherited)"

@@ -62,7 +62,11 @@ struct SettingsView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if modelManager.isDownloaded(model) {
+                            if !model.isAvailable {
+                                Text("未接入")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else if modelManager.isDownloaded(model) {
                                 Button("已下载") {
                                     modelManager.delete(model)
                                 }
@@ -80,6 +84,11 @@ struct SettingsView: View {
                                 .controlSize(.small)
                             }
                         }
+                    }
+                    if let lastError = modelManager.lastError {
+                        Text(lastError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
                 }
 
