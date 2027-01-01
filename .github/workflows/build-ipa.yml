@@ -22,14 +22,15 @@ jobs:
           rustup target add aarch64-apple-ios
           mkdir -p Vendor/TinyASR/lib Vendor/TinyASR/include
 
-      - name: Build TinyASR static library (optional if upstream C-API available)
-        continue-on-error: true
+      - name: Build TinyASR static library
         run: |
           git clone --depth 1 https://github.com/dkaraush/tinyasr.git /tmp/tinyasr
           cd /tmp/tinyasr
           cargo build --release --features c-api --target aarch64-apple-ios
           cp target/aarch64-apple-ios/release/libtinyasr.a "$GITHUB_WORKSPACE/Vendor/TinyASR/lib/"
-          find . -name "tinyasr*.h" -exec cp {} "$GITHUB_WORKSPACE/Vendor/TinyASR/include/" \;
+          cp include/tinyasr.h "$GITHUB_WORKSPACE/Vendor/TinyASR/include/"
+          cp include/tinylid.h "$GITHUB_WORKSPACE/Vendor/TinyASR/include/"
+          ls -lh "$GITHUB_WORKSPACE/Vendor/TinyASR/lib/" "$GITHUB_WORKSPACE/Vendor/TinyASR/include/"
 
       - name: Generate Xcode Project
         run: xcodegen generate
@@ -38,12 +39,11 @@ jobs:
         run: |
           EXTRA_FLAGS=""
           if [ -f "Vendor/TinyASR/lib/libtinyasr.a" ]; then
-            echo "Linking libtinyasr.a"
-            EXTRA_FLAGS="" # TinyASRBridge 尚未按上游真实 C API 改写，先用 Swift fallback，避免链接不存在的符号
+            echo "Linking libtinyasr.a (real TinyASR C API)"
+            EXTRA_FLAGS="OTHER_LDFLAGS=-ltinyasr OTHER_SWIFT_FLAGS=-DTINYASR_LINKED"
           else
             echo "libtinyasr.a not found, building with Swift fallback engine"
           fi
-
           xcodebuild \
             -project WenSheng.xcodeproj \
             -scheme WenSheng \
